@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
 APP_NAME = "TermiCore"
-VERSION = "2.0.0"
+VERSION = "3.0.0"
 MIN_PYTHON = (3, 9)
 
 
@@ -199,10 +199,55 @@ def hardware_lines() -> list[str]:
     return lines
 
 
-def process_lines() -> list[str]:
+def parse_process_rows(output: str, query: str = "", limit: int = 80) -> list[str]:
+    """Parse procps `ps` output into safe, bounded display rows."""
+    rows: list[str] = []
+    needle = query.casefold().strip()
+    for line in output.splitlines():
+        parts = line.split(None, 7)
+        if len(parts) < 8 or not parts[0].isdigit():
+            continue
+        pid, ppid, user, state, cpu, mem, rss, command = parts
+        searchable = " ".join((pid, ppid, user, state, command)).casefold()
+        if needle and needle not in searchable:
+            continue
+        try:
+            rss_mib = int(rss) / 1024.0
+        except ValueError:
+            rss_mib = 0.0
+        rows.append(
+            f"{pid:>7} {ppid:>7} {user[:12]:<12} {state[:5]:<5} "
+            f"{cpu:>6} {mem:>6} {rss_mib:>8.1f} {command[:48]}"
+        )
+        if len(rows) >= max(1, min(limit, 500)):
+            break
+    return rows
+
+
+def process_lines(sort_by: str = "cpu", query: str = "") -> list[str]:
     if not have("ps"):
         return ["The ps command is not installed."]
-    return run_capture(["ps", "-eo", "pid,comm,%cpu,%mem", "--sort=-%cpu"]).splitlines()
+    sort_flag = "-%mem" if sort_by == "mem" else "-%cpu"
+    command = ["ps", "-eo", "pid,ppid,user,stat,%cpu,%mem,rss,comm", f"--sort={sort_flag}"]
+    output = run_capture(command, timeout=12)
+    header = "    PID    PPID USER         STATE  %CPU   %MEM   RSS MiB COMMAND"
+    rows = parse_process_rows(output, query=query)
+    return [header, *rows] if rows else [header, "No matching processes were found."]
+
+
+def process_detail_lines(pid: int) -> list[str]:
+    if not have("ps"):
+        return ["The ps command is not installed."]
+    if not valid_signal_target(pid):
+        return ["Invalid or protected PID."]
+    return run_capture([
+        "ps", "-p", str(pid), "-o", "pid,ppid,user,group,stat,%cpu,%mem,etime,lstart,args"
+    ], timeout=10).splitlines()
+
+
+def valid_signal_target(pid: int) -> bool:
+    # Reject PID 1, this process, non-positive values and implausibly large IDs.
+    return 1 < pid <= 2_147_483_647 and pid != os.getpid()
 
 
 def storage_lines() -> list[str]:
@@ -368,6 +413,116 @@ def battery_text() -> str:
     return "No battery detected"
 
 
+def firewall_health() -> tuple[str, str]:
+    """Return a conservative local firewall status without changing rules."""
+    observations: list[str] = []
+    active: list[str] = []
+    if have("ufw"):
+        output = run_capture(["ufw", "status"], timeout=8)
+        if "Status: active" in output:
+            active.append("UFW is active")
+        elif "Status: inactive" in output:
+            observations.append("UFW is inactive")
+    if have("firewall-cmd"):
+        output = run_capture(["firewall-cmd", "--state"], timeout=8).strip()
+        if output == "running":
+            active.append("firewalld is running")
+        elif output and "not running" in output.lower():
+            observations.append("firewalld is not running")
+    if have("nft"):
+        output = run_capture(["nft", "list", "ruleset"], timeout=8)
+        if re.search(r"\btype\s+filter\s+hook\s+(?:input|forward)\b", output):
+            active.append("nftables input/forward filter hooks are configured")
+    if active:
+        return "OK", "; ".join(active)
+    if observations:
+        return "WARN", "; ".join(observations) + "; no active firewall was confirmed"
+    return "INFO", "Firewall state could not be confirmed with available tools"
+
+
+def health_snapshot_data() -> list[dict[str, str]]:
+    """Create a quick local health snapshot; this is not a security audit."""
+    checks: list[dict[str, str]] = []
+
+    disk = shutil.disk_usage("/")
+    disk_pct = (disk.used / disk.total * 100.0) if disk.total else 0.0
+    disk_status = "WARN" if disk_pct >= 90 else "INFO" if disk_pct >= 80 else "OK"
+    checks.append({"name": "Root filesystem", "status": disk_status,
+                   "detail": f"{disk_pct:.1f}% used; {disk.free / 1024**3:.1f} GiB free"})
+
+    mem_pct = memory_percent()
+    mem_status = "WARN" if mem_pct >= 90 else "INFO" if mem_pct >= 80 else "OK"
+    checks.append({"name": "Memory", "status": mem_status, "detail": f"{mem_pct:.1f}% used"})
+
+    temp = temperature_text()
+    temp_match = re.search(r"(\d+(?:\.\d+)?)\s*°?C", temp)
+    if temp_match:
+        celsius = float(temp_match.group(1))
+        temp_status = "WARN" if celsius >= 90 else "INFO" if celsius >= 80 else "OK"
+        temp_detail = f"{celsius:.0f} °C (highest readable sensor)"
+    else:
+        temp_status, temp_detail = "INFO", temp
+    checks.append({"name": "Temperature", "status": temp_status, "detail": temp_detail})
+
+    battery = battery_text()
+    battery_match = re.match(r"(\d+)%", battery)
+    if battery_match:
+        charge = int(battery_match.group(1))
+        battery_status = "WARN" if charge <= 10 else "INFO" if charge <= 20 else "OK"
+    else:
+        battery_status = "INFO"
+    checks.append({"name": "Battery", "status": battery_status, "detail": battery})
+
+    if have("systemctl"):
+        failed = run_capture(["systemctl", "--failed", "--no-legend", "--plain"], timeout=15)
+        if any(marker in failed for marker in ("System has not been booted", "Failed to connect to bus", "not been booted with systemd")):
+            checks.append({"name": "Service manager", "status": "INFO", "detail": "systemd is installed but its manager is not reachable"})
+        else:
+            failed_rows = [] if failed == "(No output)" or not failed else [line for line in failed.splitlines() if line.strip() and not line.startswith("Required command") and not line.startswith("[Exit code:")]
+            count = len(failed_rows)
+            checks.append({"name": "Failed systemd units", "status": "WARN" if count else "OK",
+                           "detail": f"{count} failed unit(s)"})
+    else:
+        checks.append({"name": "Service manager", "status": "INFO", "detail": "systemd is not available"})
+
+    firewall_status, firewall_detail = firewall_health()
+    checks.append({"name": "Firewall", "status": firewall_status, "detail": firewall_detail})
+    return checks
+
+
+def health_report_lines() -> list[str]:
+    checks = health_snapshot_data()
+    lines = ["SYSTEM HEALTH SNAPSHOT", "=" * 22, "", "Status  Check                  Details", "------  ---------------------  --------------------------------"]
+    for item in checks:
+        lines.append(f"{item['status']:<6}  {item['name']:<21}  {item['detail']}")
+    lines += ["", "This is a quick local health overview, not a complete security audit.",
+              "INFO means a metric is unavailable or is informational; inspect WARN items manually."]
+    return lines
+
+
+def network_diagnostics_lines() -> list[str]:
+    lines = ["NETWORK DIAGNOSTICS", "=" * 19, "", "INTERFACES"]
+    if have("ip"):
+        lines.extend(run_capture(["ip", "-brief", "address"], timeout=10).splitlines())
+        lines += ["", "DEFAULT ROUTE"]
+        routes = run_capture(["ip", "route", "show", "default"], timeout=10)
+        lines.extend(routes.splitlines())
+    else:
+        lines.append("iproute2 (`ip`) is not installed.")
+    lines += ["", "DNS RESOLVERS"]
+    resolvers = []
+    for line in read_text("/etc/resolv.conf", "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "nameserver":
+            resolvers.append(parts[1])
+    lines.extend(resolvers or ["No nameserver entries found in /etc/resolv.conf."])
+    if have("nmcli"):
+        lines += ["", "NETWORKMANAGER"]
+        lines.extend(run_capture(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"], timeout=10).splitlines())
+    lines += ["", "No network settings were changed."]
+    return lines
+
+
 def network_totals() -> tuple[int, int]:
     received = sent = 0
     for line in read_text("/proc/net/dev", "").splitlines()[2:]:
@@ -516,9 +671,11 @@ def report_data() -> dict[str, object]:
             "package_manager_executable": executable,
             "python": platform.python_version(),
         },
+        "health_checks": health_snapshot_data(),
         "notes": [
             "This report is saved locally and is not uploaded by TermiCore.",
             "Review the hostname and system details before sharing the file publicly.",
+            "Health checks are a quick local overview, not a security audit.",
         ],
     }
 
@@ -528,7 +685,7 @@ def export_report() -> Path:
     report_dir.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
     destination = report_dir / f"termicore-report-{stamp}.json"
-    destination.write_text(json.dumps(report_data(), indent=2, ensure_ascii=False) + "\\n", encoding="utf-8")
+    destination.write_text(json.dumps(report_data(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return destination
 
 
@@ -680,28 +837,57 @@ def validate_name(value: str) -> bool:
 
 
 def do_processes(stdscr) -> None:
-    action = choose(stdscr, "Processes", ["Show processes (sorted by CPU)", "Terminate a process by PID"])
+    options = [
+        "Top processes by CPU",
+        "Top processes by memory",
+        "Find process by name / user / PID",
+        "Inspect process by PID",
+        "Send SIGTERM to PID",
+        "Force terminate with SIGKILL",
+    ]
+    action = choose(stdscr, "Process manager", options)
+    if action is None:
+        return
     if action == 0:
-        show_text(stdscr, "Processes", process_lines())
-    elif action == 1:
-        raw = prompt(stdscr, "Enter the PID to send SIGTERM:")
-        if not raw.isdigit():
-            show_text(stdscr, "Invalid PID", ["PID must be a positive integer."])
+        show_text(stdscr, "Top processes by CPU", process_lines("cpu"))
+        return
+    if action == 1:
+        show_text(stdscr, "Top processes by memory", process_lines("mem"))
+        return
+    if action == 2:
+        query = prompt(stdscr, "Filter by process name, user, or PID:")
+        if not query or len(query) > 128 or any(ord(char) < 32 for char in query):
+            show_text(stdscr, "Process search", ["Enter a search term of 1–128 characters."])
             return
-        pid = int(raw)
-        if pid <= 1 or pid == os.getpid():
-            show_text(stdscr, "Blocked", ["For safety, PID 1 and TermiCore's own process cannot be terminated here."])
-            return
-        if confirm(stdscr, f"Send SIGTERM to PID {pid}?"):
-            try:
-                os.kill(pid, signal.SIGTERM)
-                show_text(stdscr, "Process signal", [f"SIGTERM was sent to PID {pid}.", "The process may take time to exit or may ignore this signal."])
-            except ProcessLookupError:
-                show_text(stdscr, "Process not found", [f"PID {pid} does not exist."])
-            except PermissionError:
-                show_text(stdscr, "Permission denied", ["You do not have permission to signal this process."])
-            except OSError as exc:
-                show_text(stdscr, "Error", [str(exc)])
+        show_text(stdscr, f"Process search: {query}", process_lines("cpu", query))
+        return
+
+    raw = prompt(stdscr, "Enter PID:")
+    if not raw.isdigit() or not valid_signal_target(int(raw)):
+        show_text(stdscr, "Invalid PID", ["Enter a positive PID other than PID 1 or TermiCore itself."])
+        return
+    pid = int(raw)
+    if action == 3:
+        show_text(stdscr, f"Process details: {pid}", process_detail_lines(pid))
+        return
+
+    sig = signal.SIGTERM if action == 4 else signal.SIGKILL
+    label = "SIGTERM" if sig == signal.SIGTERM else "SIGKILL"
+    warning = f"Send {label} to PID {pid}?"
+    if sig == signal.SIGKILL:
+        warning += " This forcefully stops the process and cannot be undone."
+    if not confirm(stdscr, warning):
+        return
+    try:
+        os.kill(pid, sig)
+        show_text(stdscr, "Process signal", [f"{label} was sent to PID {pid}.",
+                    "The process may exit immediately or may not be owned by your user."])
+    except ProcessLookupError:
+        show_text(stdscr, "Process not found", [f"PID {pid} no longer exists."])
+    except PermissionError:
+        show_text(stdscr, "Permission denied", ["You cannot signal this process as the current user."])
+    except OSError as exc:
+        show_text(stdscr, "Process signal error", [str(exc)])
 
 
 def do_storage(stdscr) -> None:
@@ -716,15 +902,17 @@ def do_storage(stdscr) -> None:
 
 
 def do_network(stdscr) -> None:
-    options = ["Interface addresses", "Routing table", "Listening ports and sockets", "Ping a host", "DNS lookup"]
+    options = ["Network diagnostics summary", "Interface addresses", "Routing table", "Listening ports and sockets", "Ping a host", "DNS lookup"]
     action = choose(stdscr, "Network", options)
     if action == 0:
-        show_text(stdscr, "Interfaces", network_lines("addresses"))
+        show_text(stdscr, "Network diagnostics", network_diagnostics_lines())
     elif action == 1:
-        show_text(stdscr, "Routes", network_lines("routes"))
+        show_text(stdscr, "Interfaces", network_lines("addresses"))
     elif action == 2:
-        show_text(stdscr, "Sockets", network_lines("sockets"))
+        show_text(stdscr, "Routes", network_lines("routes"))
     elif action == 3:
+        show_text(stdscr, "Sockets", network_lines("sockets"))
+    elif action == 4:
         host = prompt(stdscr, "Enter a hostname or IP address:")
         if not host or len(host) > 253 or re.fullmatch(r"[A-Za-z0-9.:%_-]+", host) is None:
             show_text(stdscr, "Invalid host", ["Enter a valid hostname or IP address."])
@@ -732,7 +920,7 @@ def do_network(stdscr) -> None:
             show_command(stdscr, f"Ping {host}", ["ping", "-c", "4", "-W", "2", host], timeout=15)
         else:
             show_text(stdscr, "Ping", ["ping is not installed."])
-    elif action == 4:
+    elif action == 5:
         host = prompt(stdscr, "Hostname to resolve:")
         if not host or len(host) > 253 or re.fullmatch(r"[A-Za-z0-9.-]+", host) is None:
             show_text(stdscr, "Invalid hostname", ["Enter a valid DNS hostname."])
@@ -919,10 +1107,11 @@ def doctor_lines() -> list[str]:
 
 def main_menu(stdscr) -> None:
     options = [
+        "System health snapshot",
         "Live system monitor",
         "System overview",
         "Hardware information",
-        "Processes",
+        "Process manager",
         "Storage and disks",
         "Network tools",
         "Services (systemd)",
@@ -936,6 +1125,7 @@ def main_menu(stdscr) -> None:
         "Exit",
     ]
     handlers = [
+        lambda: show_text(stdscr, "System health", health_report_lines()),
         lambda: live_monitor(stdscr),
         lambda: show_text(stdscr, "System overview", dashboard_lines()),
         lambda: show_text(stdscr, "Hardware", hardware_lines()),
@@ -953,10 +1143,10 @@ def main_menu(stdscr) -> None:
             f"{APP_NAME} v{VERSION}",
             "A lightweight Linux terminal control center.",
             "",
-            "V2: live CPU/RAM/network monitor, temperature and battery sensors, DNS lookup, JSON reports, and safer package workflows.",
+            "V3: health snapshot, process explorer, network diagnostics, expanded JSON reports, and safer administration.",
             "",
             "Navigation: Arrow keys or J/K, Enter to select, Q to go back.",
-            "Most administrative actions require typing YES before running.",
+            "Administrative actions require typing YES before running.",
             "Package managers keep their own transaction confirmation prompts.",
             "",
             "Supported package managers: apt, pacman, dnf, zypper, apk.",
@@ -967,7 +1157,7 @@ def main_menu(stdscr) -> None:
     ]
     while True:
         selected = choose(stdscr, "Linux Control Center", options)
-        if selected is None or selected == 14:
+        if selected is None or selected == 15:
             return
         handlers[selected]()
 
@@ -999,6 +1189,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
     parser.add_argument("--doctor", action="store_true", help="print environment diagnostics and exit")
     parser.add_argument("--info", action="store_true", help="print a system overview and exit")
+    parser.add_argument("--health", action="store_true", help="print a read-only system health snapshot and exit")
+    parser.add_argument("--processes", action="store_true", help="print top processes by CPU and exit")
+    parser.add_argument("--network-info", action="store_true", help="print network diagnostics and exit")
     parser.add_argument("--check-updates", action="store_true", help="check available package updates without installing them")
     parser.add_argument("--export-report", nargs="?", const="", metavar="PATH", help="export a local JSON system report (optional output path)")
     return parser.parse_args()
@@ -1016,6 +1209,18 @@ def cli() -> int:
     if args.info:
         print("TermiCore — System overview\n===========================")
         print("\n".join(dashboard_lines()))
+        return 0
+    if args.health:
+        print("TermiCore — System health\n=========================")
+        print("\n".join(health_report_lines()))
+        return 0
+    if args.processes:
+        print("TermiCore — Top processes\n=========================")
+        print("\n".join(process_lines("cpu")))
+        return 0
+    if args.network_info:
+        print("TermiCore — Network diagnostics\n================================")
+        print("\n".join(network_diagnostics_lines()))
         return 0
     if args.check_updates:
         print("TermiCore — Available package updates (read-only)\n================================================")

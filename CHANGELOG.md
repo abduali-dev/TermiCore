@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.0.0 — 2026-12-03
+
+- Added a System Health snapshot for root disk usage, memory, available thermal readings, battery level, failed systemd units and detectable firewall status.
+- Added a process manager with CPU/memory sorting, search, PID inspection, SIGTERM and explicitly confirmed SIGKILL.
+- Added a read-only network diagnostics summary for interfaces, default routes, DNS resolvers and NetworkManager state when available.
+- Added `--health`, `--processes` and `--network-info` command-line options.
+- Included health checks in local JSON reports.
+- Fixed the JSON report trailing newline so exported reports remain valid JSON.
+- Expanded tests and documentation.
+
 ## 2.0.0 — 2026-12-02
 
 - Added live CPU, memory, network throughput, load, temperature and battery monitoring.

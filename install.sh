@@ -12,7 +12,7 @@ python3 -c 'import sys; sys.exit("TermiCore requires Python 3.9 or newer") if sy
 python3 -m py_compile "${SOURCE_DIR}/termicore.py"
 mkdir -p "${TARGET_DIR}"
 install -m 755 "${SOURCE_DIR}/termicore.py" "${TARGET}"
-echo "TermiCore 2.0.0 installed: ${TARGET}"
+echo "TermiCore 3.0.0 installed: ${TARGET}"
 case ":${PATH}:" in
   *":${TARGET_DIR}:"*) echo "Run it with: termicore" ;;
   *)

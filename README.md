@@ -1,31 +1,32 @@
 # TermiCore
 
-**TermiCore 2.0.0 — a lightweight Linux terminal control center.**
+**TermiCore 3.0.0 — Linux Control Center for the terminal.**
 
-A keyboard-driven TUI for system monitoring, administration and diagnostics. Written in Python and based only on the standard library: no `pip install` and no external Python packages.
+A keyboard-driven terminal interface for monitoring and administering Linux systems. Built with Python's standard library: no `pip install` and no third-party Python dependencies.
 
-## What's new in 2.0.0
+## What's new in 3.0.0
 
-- **Live monitor:** CPU and memory meters, load average, network throughput, temperature (when exposed by the driver), battery status and uptime; refreshes once per second.
-- **JSON system reports:** export a local report from the menu or with `--export-report`.
-- **Read-only update check:** check package updates without installing anything; Arch uses `checkupdates` from `pacman-contrib` when available.
-- **DNS lookup:** resolve a hostname from the Network menu.
-- **Security overview:** includes failed systemd services when systemd is available.
-- **Safer package operations:** package managers keep their own transaction confirmation prompts; Arch no longer treats a metadata refresh as an automatic full upgrade, and TermiCore never runs a partial `pacman -Sy`.
+- **System Health snapshot:** read-only overview of root disk usage, memory pressure, readable temperature sensors, battery level, failed systemd units and detectable firewall status.
+- **Process manager:** sort processes by CPU or memory, search by process/user/PID, inspect process details, send `SIGTERM`, or force-stop with `SIGKILL` after explicit confirmation.
+- **Network diagnostics:** inspect interfaces, default routes, DNS resolver entries and NetworkManager device state when available.
+- **Expanded CLI:** `--health`, `--processes` and `--network-info` for quick terminal reports without opening the TUI.
+- **Better JSON reports:** the local report now includes health checks and remains valid JSON with a proper trailing newline.
 
 ## Features
 
 - System overview: distribution, kernel, CPU, memory, storage, uptime and package manager.
+- System health snapshot with conservative `OK`, `WARN` and `INFO` indicators; this is not a full security audit.
 - Hardware: CPU, memory, block devices, partitions and optional PCI device listing.
-- Processes: process list and confirmed `SIGTERM` by PID.
+- Process manager: top CPU/memory lists, search, details and confirmed process signals.
+- Live monitor: CPU and memory meters, load average, network throughput, temperature (when exposed by the driver), battery status and uptime; refreshes once per second.
 - Storage: block devices, filesystems, mount points and disk usage.
-- Network: interfaces, routes, listening sockets, ping and DNS lookup.
+- Network: interfaces, routes, listening sockets, ping, DNS lookup and read-only diagnostics.
 - Services: list, inspect, start, stop, restart, enable and disable systemd units.
 - Packages: search, check updates, install, remove and upgrade.
 - Logs: recent journal entries and kernel warnings/errors.
 - Security overview: firewall tools, listening sockets, SSH status and failed systemd services.
 - Maintenance: package cache cleanup.
-- Diagnostics and local JSON report export.
+- Local JSON system report export.
 
 ### Supported package managers
 
@@ -38,7 +39,7 @@ APT (Debian/Ubuntu/Linux Mint), pacman (Arch and derivatives), DNF (Fedora), Zyp
 - Interactive terminal with `curses` support
 - `sudo` for administrative actions when not running as root
 
-Optional utilities enrich the output: `ip`, `ss`, `lsblk`, `ps`, `lspci`, `ping`, `journalctl`, `systemctl` and `checkupdates`.
+Optional utilities enrich the output: `ip`, `ss`, `lsblk`, `ps`, `lspci`, `ping`, `journalctl`, `systemctl`, `nmcli` and `checkupdates`.
 
 ## Quick start
 
@@ -62,26 +63,29 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 source ~/.bashrc
 ```
 
-For Fish, add the path with:
+For Fish:
 
 ```fish
 fish_add_path ~/.local/bin
 ```
 
-Run it with `termicore`. Uninstall the command (local reports are kept) with `./uninstall.sh`.
+Run with `termicore`. Uninstall the command (local reports are kept) with `./uninstall.sh`.
 
 ## Command-line options
 
 ```bash
 termicore --version
-termicore --info
 termicore --doctor
+termicore --info
+termicore --health
+termicore --processes
+termicore --network-info
 termicore --check-updates
 termicore --export-report
 termicore --export-report ./termicore-report.json
 ```
 
-The report is saved by default to `~/.local/share/termicore/reports/`. It contains local machine details, including hostname; review it before sharing. TermiCore does not upload reports.
+The report is saved by default to `~/.local/share/termicore/reports/`. It contains host and system details; review it before sharing. Reports stay local and are never uploaded automatically.
 
 ## Controls
 
@@ -96,16 +100,16 @@ The report is saved by default to `~/.local/share/termicore/reports/`. It contai
 
 ## Safety model
 
-- Normal monitoring and read-only screens do not need root privileges.
+- Monitoring and read-only screens do not need root privileges.
 - TermiCore does not run the whole application as root.
 - Administrative commands request `sudo` only when needed.
 - System changes require typing `YES`; package managers also show their normal transaction confirmation.
-- Process termination sends `SIGTERM`; PID 1 and TermiCore's own PID are blocked.
+- Process signalling is limited to explicit PID selection; PID 1 and TermiCore itself are blocked. `SIGKILL` requires an additional explicit confirmation.
 - The app does not format disks, edit partitions, change bootloaders, delete personal files or change firewall rules.
-- The security overview is not a complete audit or vulnerability scanner.
+- Health and security summaries are local quick checks, not a complete security audit or vulnerability scanner.
 - JSON reports stay on the local machine unless the user chooses to share them.
 
-**Important:** System upgrades can change system behavior. Read the package manager's transaction summary and keep backups of important data.
+**Important:** System upgrades and process termination can interrupt work or change system behavior. Review prompts carefully and keep backups of important data.
 
 ## Project structure
 
@@ -116,7 +120,8 @@ TermiCore/
 ├── uninstall.sh
 ├── README.md
 ├── CHANGELOG.md
-└── tests/test_termicore.py
+└── tests/
+    └── test_termicore.py
 ```
 
 ## Development checks
@@ -124,10 +129,12 @@ TermiCore/
 ```bash
 python3 -m py_compile termicore.py
 python3 -m unittest discover -s tests -v
+bash -n install.sh uninstall.sh
 python3 termicore.py --version
 python3 termicore.py --doctor
-python3 termicore.py --info
-python3 termicore.py --check-updates
+python3 termicore.py --health
+python3 termicore.py --processes
+python3 termicore.py --network-info
 ```
 
 ## Troubleshooting
@@ -136,7 +143,8 @@ python3 termicore.py --check-updates
 - **`systemctl` unavailable:** service management and journal inspection require systemd; other modules can still work.
 - **Arch update check says `checkupdates` is missing:** install `pacman-contrib`; update checks remain read-only.
 - **Temperature unavailable:** not every kernel/driver exposes a readable thermal sensor.
-- **Interface too small:** increase the terminal size and restart TermiCore.
+- **Firewall is `INFO`:** TermiCore could not confirm firewall state from installed tools; inspect your distribution's firewall manager manually.
+- **Terminal is too small:** increase the terminal size and restart TermiCore.
 
 ---
 
