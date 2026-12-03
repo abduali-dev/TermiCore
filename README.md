@@ -1,110 +1,111 @@
 # TermiCore
 
-**A lightweight Linux terminal control center.**
+**TermiCore 2.0.0 — a lightweight Linux terminal control center.**
 
-TermiCore brings common system-administration tasks into one keyboard-driven terminal interface. It is written in Python and uses only the Python standard library, so there are no third-party Python packages to install.
+A keyboard-driven TUI for system monitoring, administration and diagnostics. Written in Python and based only on the standard library: no `pip install` and no external Python packages.
+
+## What's new in 2.0.0
+
+- **Live monitor:** CPU and memory meters, load average, network throughput, temperature (when exposed by the driver), battery status and uptime; refreshes once per second.
+- **JSON system reports:** export a local report from the menu or with `--export-report`.
+- **Read-only update check:** check package updates without installing anything; Arch uses `checkupdates` from `pacman-contrib` when available.
+- **DNS lookup:** resolve a hostname from the Network menu.
+- **Security overview:** includes failed systemd services when systemd is available.
+- **Safer package operations:** package managers keep their own transaction confirmation prompts; Arch no longer treats a metadata refresh as an automatic full upgrade, and TermiCore never runs a partial `pacman -Sy`.
 
 ## Features
 
-- **System overview** — distribution, kernel, CPU, memory, storage, uptime, and package manager.
-- **Hardware** — CPU details, memory, block devices, partitions, and PCI devices when `lspci` is available.
-- **Processes** — inspect processes sorted by CPU usage and send `SIGTERM` to a selected PID.
-- **Storage** — view block devices, filesystems, mount points, and disk usage.
-- **Network** — inspect interfaces, routes, listening sockets, and ping a host.
-- **Services** — list running systemd services, inspect status, and start, stop, restart, enable, or disable a unit.
-- **Packages** — search, install, remove, refresh metadata, and upgrade packages.
-- **Logs** — inspect recent journal entries and kernel warnings/errors.
-- **Security overview** — check common firewall tools, listening sockets, and SSH service status.
-- **Maintenance** — clean the package-manager cache.
-- **Diagnostics** — check the runtime and availability of common system tools.
+- System overview: distribution, kernel, CPU, memory, storage, uptime and package manager.
+- Hardware: CPU, memory, block devices, partitions and optional PCI device listing.
+- Processes: process list and confirmed `SIGTERM` by PID.
+- Storage: block devices, filesystems, mount points and disk usage.
+- Network: interfaces, routes, listening sockets, ping and DNS lookup.
+- Services: list, inspect, start, stop, restart, enable and disable systemd units.
+- Packages: search, check updates, install, remove and upgrade.
+- Logs: recent journal entries and kernel warnings/errors.
+- Security overview: firewall tools, listening sockets, SSH status and failed systemd services.
+- Maintenance: package cache cleanup.
+- Diagnostics and local JSON report export.
 
 ### Supported package managers
 
-- APT (Debian, Ubuntu, Linux Mint and derivatives)
-- pacman (Arch Linux and derivatives)
-- DNF (Fedora and compatible distributions)
-- Zypper (openSUSE)
-- APK (Alpine Linux)
-
-The available features depend on the commands installed on the host distribution. TermiCore reports missing utilities instead of silently skipping them. On Arch Linux, the package metadata refresh action runs a full `pacman -Syu` upgrade as well: Arch does not support partial upgrades.
+APT (Debian/Ubuntu/Linux Mint), pacman (Arch and derivatives), DNF (Fedora), Zypper (openSUSE) and APK (Alpine). Availability depends on commands installed on the host.
 
 ## Requirements
 
 - Linux
 - Python 3.9 or newer
-- An interactive terminal with `curses` support
+- Interactive terminal with `curses` support
 - `sudo` for administrative actions when not running as root
 
-No external Python dependencies are required.
+Optional utilities enrich the output: `ip`, `ss`, `lsblk`, `ps`, `lspci`, `ping`, `journalctl`, `systemctl` and `checkupdates`.
 
-## Run without installing
-
-Clone the repository and launch the program:
+## Quick start
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/TermiCore.git
+git clone https://github.com/abduali-dev/TermiCore.git
 cd TermiCore
 python3 termicore.py
 ```
 
-You can also run the quick system overview or diagnostics without opening the interface:
-
-```bash
-python3 termicore.py --info
-python3 termicore.py --doctor
-python3 termicore.py --version
-```
-
-## Install for your user
-
-From the project directory:
+## Install for the current user
 
 ```bash
 chmod +x install.sh
 ./install.sh
 ```
 
-The installer places the executable in `~/.local/bin/termicore`. If that directory is not in your `PATH`, add it with:
+The installer places the command at `~/.local/bin/termicore`. If that directory is not in `PATH`, add it to your shell configuration:
 
 ```bash
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 source ~/.bashrc
 ```
 
-Then launch it from any terminal:
+For Fish, add the path with:
 
-```bash
-termicore
+```fish
+fish_add_path ~/.local/bin
 ```
 
-To uninstall the user-level command:
+Run it with `termicore`. Uninstall the command (local reports are kept) with `./uninstall.sh`.
+
+## Command-line options
 
 ```bash
-./uninstall.sh
+termicore --version
+termicore --info
+termicore --doctor
+termicore --check-updates
+termicore --export-report
+termicore --export-report ./termicore-report.json
 ```
+
+The report is saved by default to `~/.local/share/termicore/reports/`. It contains local machine details, including hostname; review it before sharing. TermiCore does not upload reports.
 
 ## Controls
 
 | Key | Action |
 |---|---|
 | `↑` / `↓` or `J` / `K` | Move through menus and output |
-| `Enter` | Select an item |
-| `1`–`9` | Select a visible menu item by number |
-| `PgUp` / `PgDn` | Scroll output by a page |
-| `Home` / `End` | Jump to the beginning or end of output |
-| `Q` / `Esc` | Go back or exit |
+| `Enter` | Select |
+| `1`–`9` | Select a visible menu item |
+| `PgUp` / `PgDn` | Scroll output |
+| `Home` / `End` | Jump to beginning/end |
+| `Q` / `Esc` | Back or exit |
 
 ## Safety model
 
-- The dashboard and inspection screens do not require root privileges.
-- TermiCore does not run the entire application as root.
-- `sudo` is requested only for administrative operations that need elevated privileges.
-- Service changes, package changes, upgrades, and cache cleanup require the user to type `YES` before execution.
+- Normal monitoring and read-only screens do not need root privileges.
+- TermiCore does not run the whole application as root.
+- Administrative commands request `sudo` only when needed.
+- System changes require typing `YES`; package managers also show their normal transaction confirmation.
 - Process termination sends `SIGTERM`; PID 1 and TermiCore's own PID are blocked.
-- TermiCore does not format disks, edit partitions, modify bootloaders, delete personal files, or change firewall rules.
-- Commands are started with argument lists rather than through a shell.
+- The app does not format disks, edit partitions, change bootloaders, delete personal files or change firewall rules.
+- The security overview is not a complete audit or vulnerability scanner.
+- JSON reports stay on the local machine unless the user chooses to share them.
 
-**Important:** The security screen is a quick local overview, not a full security audit. Review every administrative action before approving it. Package upgrades can change system behavior; keep backups of important data.
+**Important:** System upgrades can change system behavior. Read the package manager's transaction summary and keep backups of important data.
 
 ## Project structure
 
@@ -114,34 +115,28 @@ TermiCore/
 ├── install.sh
 ├── uninstall.sh
 ├── README.md
-└── .gitignore
+├── CHANGELOG.md
+└── tests/test_termicore.py
 ```
-
-## Troubleshooting
-
-**`curses` is unavailable**
-
-Install the Python curses/terminal support package supplied by your distribution. On some minimal Python builds, it is provided separately.
-
-**`systemctl` is unavailable**
-
-Service management and journal inspection require systemd. Other parts of TermiCore can still work on non-systemd distributions.
-
-**A command is not found**
-
-Install the corresponding system utility using your distribution's package manager. Common examples include `iproute2` (`ip`, `ss`), `util-linux` (`lsblk`), `procps` (`ps`), and `pciutils` (`lspci`).
-
-**The interface does not fit the terminal**
-
-Increase the terminal window size and start TermiCore again.
 
 ## Development checks
 
 ```bash
 python3 -m py_compile termicore.py
+python3 -m unittest discover -s tests -v
+python3 termicore.py --version
 python3 termicore.py --doctor
 python3 termicore.py --info
+python3 termicore.py --check-updates
 ```
+
+## Troubleshooting
+
+- **`curses` unavailable:** install the terminal/curses support package supplied by your distribution.
+- **`systemctl` unavailable:** service management and journal inspection require systemd; other modules can still work.
+- **Arch update check says `checkupdates` is missing:** install `pacman-contrib`; update checks remain read-only.
+- **Temperature unavailable:** not every kernel/driver exposes a readable thermal sensor.
+- **Interface too small:** increase the terminal size and restart TermiCore.
 
 ---
 

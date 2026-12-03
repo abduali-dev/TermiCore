@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import curses
+import datetime as dt
+import json
 import os
 import platform
 import re
@@ -19,7 +21,7 @@ from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
 APP_NAME = "TermiCore"
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 MIN_PYTHON = (3, 9)
 
 
@@ -151,6 +153,8 @@ def dashboard_lines() -> list[str]:
     release = os_release()
     used_mem, total_mem = memory_info()
     manager, _ = package_manager()
+    load = read_text("/proc/loadavg", "Unavailable").split()
+    load_text = ", ".join(load[:3]) if len(load) >= 3 else "Unavailable"
     return [
         f"Hostname       {socket.gethostname()}",
         f"Distribution   {release.get('PRETTY_NAME', platform.system())}",
@@ -158,13 +162,16 @@ def dashboard_lines() -> list[str]:
         f"Architecture   {platform.machine()}",
         f"CPU            {cpu_model()}",
         f"CPU cores      {os.cpu_count() or 'Unknown'}",
-        f"Memory         {used_mem} / {total_mem}",
+        f"Load average   {load_text}",
+        f"Memory         {used_mem} / {total_mem} ({memory_percent():.0f}% used)",
         f"Root storage   {disk_summary('/')}",
+        f"Temperature    {temperature_text()}",
+        f"Battery        {battery_text()}",
         f"Uptime         {uptime_text()}",
         f"Package tool   {manager or 'Not detected'}",
         f"Python         {platform.python_version()}",
         "",
-        "TermiCore does not run as root by default. Administrative actions request sudo only when needed.",
+        "TermiCore runs without root. Privileged actions request elevation only when needed.",
     ]
 
 
@@ -269,10 +276,12 @@ def security_lines() -> list[str]:
         lines.extend(run_capture(["systemctl", "is-active", "ssh.service", "sshd.service"]).splitlines())
     else:
         lines.append("systemctl is not available.")
-    lines += [
-        "",
-        "Note: this is a quick local overview, not a full security audit or vulnerability scan.",
-    ]
+    lines += ["", "Failed systemd services:"]
+    if have("systemctl"):
+        lines.extend(run_capture(["systemctl", "--failed", "--no-pager", "--plain"], timeout=15).splitlines())
+    else:
+        lines.append("systemctl is not available.")
+    lines += ["", "Note: this is a quick local overview, not a full security audit or vulnerability scan."]
     return lines
 
 
@@ -285,6 +294,242 @@ def maintenance_lines() -> list[str]:
         "Maintenance actions are intentionally limited to package metadata refresh, system upgrade, and package-cache cleanup.",
         "TermiCore does not automatically delete user files, edit partitions, change boot settings, or disable services.",
     ]
+
+
+
+def memory_percent() -> float:
+    values: dict[str, int] = {}
+    for line in read_text("/proc/meminfo", "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            values[parts[0].rstrip(":")] = int(parts[1])
+    total = values.get("MemTotal", 0)
+    available = values.get("MemAvailable", 0)
+    if total <= 0:
+        return 0.0
+    return max(0.0, min(100.0, (total - available) / total * 100.0))
+
+
+def cpu_counters() -> Optional[tuple[int, int]]:
+    """Return total and idle CPU ticks from /proc/stat."""
+    first = read_text("/proc/stat", "").splitlines()[:1]
+    if not first or not first[0].startswith("cpu "):
+        return None
+    try:
+        values = [int(item) for item in first[0].split()[1:]]
+        if len(values) < 4:
+            return None
+        total = sum(values[:8])
+        idle = values[3] + (values[4] if len(values) > 4 else 0)
+        return total, idle
+    except ValueError:
+        return None
+
+
+def cpu_usage(previous: Optional[tuple[int, int]], current: Optional[tuple[int, int]]) -> Optional[float]:
+    if previous is None or current is None:
+        return None
+    total_delta = current[0] - previous[0]
+    idle_delta = current[1] - previous[1]
+    if total_delta <= 0:
+        return 0.0
+    return max(0.0, min(100.0, (1.0 - idle_delta / total_delta) * 100.0))
+
+
+def temperature_text() -> str:
+    """Read a plausible CPU/system temperature from Linux thermal sysfs when exposed."""
+    candidates: list[float] = []
+    thermal = list(Path("/sys/class/thermal").glob("thermal_zone*/temp"))
+    hwmon = list(Path("/sys/class/hwmon").glob("hwmon*/temp*_input"))
+    for path in thermal + hwmon:
+        try:
+            value = float(path.read_text(encoding="ascii").strip())
+            celsius = value / 1000.0 if value > 1000 else value
+            if 0 < celsius < 120:
+                candidates.append(celsius)
+        except (OSError, ValueError):
+            continue
+    return f"{max(candidates):.0f} °C" if candidates else "Not exposed by hardware/driver"
+
+
+def battery_text() -> str:
+    for path in Path("/sys/class/power_supply").glob("*"):
+        try:
+            kind = (path / "type").read_text(encoding="ascii").strip()
+            if kind.lower() != "battery":
+                continue
+            capacity = (path / "capacity").read_text(encoding="ascii").strip()
+            status_path = path / "status"
+            status = status_path.read_text(encoding="ascii").strip() if status_path.exists() else "Unknown"
+            if capacity.isdigit():
+                return f"{capacity}% ({status})"
+        except OSError:
+            continue
+    return "No battery detected"
+
+
+def network_totals() -> tuple[int, int]:
+    received = sent = 0
+    for line in read_text("/proc/net/dev", "").splitlines()[2:]:
+        if ":" not in line:
+            continue
+        interface, data = line.split(":", 1)
+        if interface.strip() == "lo":
+            continue
+        fields = data.split()
+        if len(fields) >= 9:
+            try:
+                received += int(fields[0])
+                sent += int(fields[8])
+            except ValueError:
+                pass
+    return received, sent
+
+
+def format_rate(value: float) -> str:
+    units = ("B/s", "KiB/s", "MiB/s", "GiB/s")
+    amount = max(0.0, value)
+    unit = units[0]
+    for unit in units:
+        if amount < 1024 or unit == units[-1]:
+            break
+        amount /= 1024
+    return f"{amount:.1f} {unit}"
+
+
+def draw_meter(stdscr, y: int, label: str, percent: Optional[float], width: int) -> None:
+    if percent is None:
+        safe_addstr(stdscr, y, 3, f"{label:<10} unavailable")
+        return
+    value = max(0.0, min(100.0, percent))
+    bar_width = max(5, min(36, width - 25))
+    filled = int(round(bar_width * value / 100.0))
+    bar = "[" + "#" * filled + "-" * (bar_width - filled) + "]"
+    safe_addstr(stdscr, y, 3, f"{label:<10} {bar} {value:5.1f}%")
+
+
+def live_monitor(stdscr) -> None:
+    """Refresh CPU, memory, network, temperature and battery once per second."""
+    previous_cpu = cpu_counters()
+    previous_net = network_totals()
+    previous_time = time.monotonic()
+    try:
+        stdscr.timeout(1000)
+        while True:
+            current_cpu = cpu_counters()
+            current_net = network_totals()
+            now = time.monotonic()
+            elapsed = max(0.001, now - previous_time)
+            cpu = cpu_usage(previous_cpu, current_cpu)
+            rx_rate = max(0, current_net[0] - previous_net[0]) / elapsed
+            tx_rate = max(0, current_net[1] - previous_net[1]) / elapsed
+            previous_cpu, previous_net, previous_time = current_cpu, current_net, now
+
+            draw_header(stdscr, "Live system monitor")
+            height, width = stdscr.getmaxyx()
+            if height < 13 or width < 48:
+                safe_addstr(stdscr, 3, 3, "Terminal is too small. Resize to at least 48x13.")
+            else:
+                load = read_text("/proc/loadavg", "Unavailable").split()
+                load_text = ", ".join(load[:3]) if len(load) >= 3 else "Unavailable"
+                draw_meter(stdscr, 3, "CPU", cpu, width)
+                draw_meter(stdscr, 5, "Memory", memory_percent(), width)
+                safe_addstr(stdscr, 7, 3, f"Load average     {load_text}")
+                safe_addstr(stdscr, 8, 3, f"Network RX       {format_rate(rx_rate)}")
+                safe_addstr(stdscr, 9, 3, f"Network TX       {format_rate(tx_rate)}")
+                safe_addstr(stdscr, 10, 3, f"Temperature      {temperature_text()}")
+                safe_addstr(stdscr, 11, 3, f"Battery          {battery_text()}")
+                safe_addstr(stdscr, 12, 3, f"Uptime           {uptime_text()}")
+                safe_addstr(stdscr, 14, 3, f"Updated          {dt.datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}")
+            safe_addstr(stdscr, height - 2, 2, "Q / Esc: back  |  Updates every second", curses.A_DIM)
+            stdscr.refresh()
+            key = stdscr.getch()
+            if key in (ord("q"), ord("Q"), 27):
+                return
+    finally:
+        stdscr.timeout(-1)
+
+
+def package_update_check_command(manager: str) -> Optional[list[str]]:
+    commands = {
+        "apt": ["apt", "list", "--upgradable"],
+        "pacman": ["checkupdates"],
+        "dnf": ["dnf", "check-update"],
+        "zypper": ["zypper", "list-updates"],
+        "apk": ["apk", "version", "-l", "<"],
+    }
+    if manager == "pacman" and not have("checkupdates"):
+        return None
+    return commands.get(manager)
+
+
+def package_upgrade_command(manager: str) -> Optional[list[str]]:
+    commands = {
+        "apt": ["apt-get", "upgrade"],
+        "pacman": ["pacman", "-Syu"],
+        "dnf": ["dnf", "upgrade"],
+        "zypper": ["zypper", "update"],
+        "apk": ["apk", "upgrade"],
+    }
+    return commands.get(manager)
+
+
+def update_check_lines() -> list[str]:
+    manager, _ = package_manager()
+    if not manager:
+        return ["No supported package manager was detected."]
+    command = package_update_check_command(manager)
+    if command is None:
+        return [
+            "Read-only update check is not available because checkupdates was not found.",
+            "On Arch Linux, install pacman-contrib to provide checkupdates.",
+            "No package database was changed and no upgrade was started.",
+        ]
+    output = run_capture(command, timeout=40)
+    return [f"Package manager: {manager}", f"Command: {' '.join(command)}", "", *output.splitlines(), "", "This check does not install or upgrade packages."]
+
+
+def report_data() -> dict[str, object]:
+    release = os_release()
+    manager, executable = package_manager()
+    used_mem, total_mem = memory_info()
+    return {
+        "application": APP_NAME,
+        "application_version": VERSION,
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "system": {
+            "hostname": socket.gethostname(),
+            "distribution": release.get("PRETTY_NAME", platform.system()),
+            "kernel": platform.release(),
+            "architecture": platform.machine(),
+            "cpu": cpu_model(),
+            "logical_cpus": os.cpu_count(),
+            "memory_used": used_mem,
+            "memory_total": total_mem,
+            "memory_percent": round(memory_percent(), 1),
+            "root_filesystem": disk_summary("/"),
+            "uptime": uptime_text(),
+            "load_average": read_text("/proc/loadavg", "Unavailable").split()[:3],
+            "temperature": temperature_text(),
+            "battery": battery_text(),
+            "package_manager": manager,
+            "package_manager_executable": executable,
+            "python": platform.python_version(),
+        },
+        "notes": [
+            "This report is saved locally and is not uploaded by TermiCore.",
+            "Review the hostname and system details before sharing the file publicly.",
+        ],
+    }
+
+
+def export_report() -> Path:
+    report_dir = Path.home() / ".local" / "share" / "termicore" / "reports"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
+    destination = report_dir / f"termicore-report-{stamp}.json"
+    destination.write_text(json.dumps(report_data(), indent=2, ensure_ascii=False) + "\\n", encoding="utf-8")
+    return destination
 
 
 def wrap_lines(lines: Iterable[str], width: int) -> list[str]:
@@ -471,7 +716,7 @@ def do_storage(stdscr) -> None:
 
 
 def do_network(stdscr) -> None:
-    options = ["Interface addresses", "Routing table", "Listening ports and sockets", "Ping a host"]
+    options = ["Interface addresses", "Routing table", "Listening ports and sockets", "Ping a host", "DNS lookup"]
     action = choose(stdscr, "Network", options)
     if action == 0:
         show_text(stdscr, "Interfaces", network_lines("addresses"))
@@ -481,12 +726,22 @@ def do_network(stdscr) -> None:
         show_text(stdscr, "Sockets", network_lines("sockets"))
     elif action == 3:
         host = prompt(stdscr, "Enter a hostname or IP address:")
-        if not host or len(host) > 253 or re.fullmatch(r"[A-Za-z0-9.:-]+", host) is None:
-            show_text(stdscr, "Invalid host", ["Enter a valid hostname or IPv4/IPv6-like address using letters, digits, dots, or hyphens."])
+        if not host or len(host) > 253 or re.fullmatch(r"[A-Za-z0-9.:%_-]+", host) is None:
+            show_text(stdscr, "Invalid host", ["Enter a valid hostname or IP address."])
         elif have("ping"):
             show_command(stdscr, f"Ping {host}", ["ping", "-c", "4", "-W", "2", host], timeout=15)
         else:
             show_text(stdscr, "Ping", ["ping is not installed."])
+    elif action == 4:
+        host = prompt(stdscr, "Hostname to resolve:")
+        if not host or len(host) > 253 or re.fullmatch(r"[A-Za-z0-9.-]+", host) is None:
+            show_text(stdscr, "Invalid hostname", ["Enter a valid DNS hostname."])
+            return
+        try:
+            records = sorted({item[4][0] for item in socket.getaddrinfo(host, None)})
+            show_text(stdscr, f"DNS lookup: {host}", [f"Resolved addresses ({len(records)}):", *records])
+        except socket.gaierror as exc:
+            show_text(stdscr, f"DNS lookup: {host}", [f"Resolution failed: {exc}"])
 
 
 def do_services(stdscr) -> None:
@@ -539,17 +794,13 @@ def package_search_command(manager: str, query: str) -> list[str]:
 def package_action_command(manager: str, operation: str, package: Optional[str] = None) -> list[str]:
     if manager == "apt":
         args = ["apt-get", "install" if operation == "install" else "remove"]
-        if operation == "install":
-            args.append("-y")
-        else:
-            args.append("-y")
         return [*args, package] if package else args
     if manager == "pacman":
-        return ["pacman", "-S", "--needed", "--noconfirm", package] if operation == "install" else ["pacman", "-R", "--noconfirm", package]
+        return ["pacman", "-S", "--needed", package] if operation == "install" else ["pacman", "-R", package]
     if manager == "dnf":
-        return ["dnf", operation, "-y", package]
+        return ["dnf", operation, package] if package else ["dnf", operation]
     if manager == "zypper":
-        return ["zypper", "--non-interactive", "install" if operation == "install" else "remove", package]
+        return ["zypper", "install" if operation == "install" else "remove", package]
     return ["apk", "add" if operation == "install" else "del", package]
 
 
@@ -558,7 +809,7 @@ def do_packages(stdscr) -> None:
     if not manager:
         show_text(stdscr, "Packages", ["No supported package manager was detected.", "Supported: apt, pacman, dnf, zypper, apk."])
         return
-    options = ["Search packages", "Refresh package metadata", "Upgrade installed packages", "Install a package", "Remove a package"]
+    options = ["Search packages", "Check for available updates (read-only)", "Upgrade installed packages", "Install a package", "Remove a package"]
     action = choose(stdscr, f"Packages ({manager})", options)
     if action is None:
         return
@@ -567,8 +818,10 @@ def do_packages(stdscr) -> None:
         if not query or len(query) > 128 or any(ord(char) < 32 for char in query):
             show_text(stdscr, "Invalid search", ["Enter a search term of 1–128 characters without control characters."])
             return
-        command = package_search_command(manager, query)
-        show_command(stdscr, f"Package search: {query}", command, timeout=25)
+        show_command(stdscr, f"Package search: {query}", package_search_command(manager, query), timeout=30)
+        return
+    if action == 1:
+        show_text(stdscr, "Available package updates", update_check_lines())
         return
     if action in (3, 4):
         package = prompt(stdscr, "Package name:")
@@ -580,33 +833,19 @@ def do_packages(stdscr) -> None:
             return
         operation = "install" if action == 3 else "remove"
         try:
-            command = privileged(package_action_command(manager, operation, package))
-            run_interactive(stdscr, command, f"{label} {package}")
+            run_interactive(stdscr, privileged(package_action_command(manager, operation, package)), f"{label} {package}")
         except RuntimeError as exc:
             show_text(stdscr, "Cannot perform action", [str(exc)])
         return
-    if action == 1:
-        labels = {
-            "apt": ["apt-get", "update"],
-            # Arch does not support partial upgrades; refresh metadata together with a full upgrade.
-        "pacman": ["pacman", "-Syu", "--noconfirm"],
-            "dnf": ["dnf", "makecache"],
-            "zypper": ["zypper", "refresh"],
-            "apk": ["apk", "update"],
-        }
-        label = "Refresh package metadata" if manager != "pacman" else "Refresh metadata and fully upgrade (Arch Linux)"
-        command = labels[manager]
-    else:
-        labels = {
-            "apt": ["apt-get", "upgrade", "-y"],
-            "pacman": ["pacman", "-Syu", "--noconfirm"],
-            "dnf": ["dnf", "upgrade", "-y"],
-            "zypper": ["zypper", "--non-interactive", "update"],
-            "apk": ["apk", "upgrade"],
-        }
-        label = "Upgrade installed packages"
-        command = labels[manager]
-    if not confirm(stdscr, f"{label} on this system?"):
+    command = package_upgrade_command(manager)
+    if command is None:
+        show_text(stdscr, "Packages", [f"Unsupported package manager: {manager}"])
+        return
+    label = "Full system upgrade"
+    warning = f"{label} using {manager}? The package manager will show its own transaction summary and confirmation prompt."
+    if manager == "pacman":
+        warning += " Arch Linux requires a full system upgrade; TermiCore will not run a partial pacman database refresh."
+    if not confirm(stdscr, warning):
         return
     try:
         run_interactive(stdscr, privileged(command), label)
@@ -643,7 +882,7 @@ def do_maintenance(stdscr) -> None:
         return
     commands = {
         "apt": ["apt-get", "clean"],
-        "pacman": ["pacman", "-Sc", "--noconfirm"],
+        "pacman": ["pacman", "-Sc"],
         "dnf": ["dnf", "clean", "packages"],
         "zypper": ["zypper", "clean", "--all"],
         "apk": ["apk", "cache", "clean"],
@@ -660,20 +899,27 @@ def do_maintenance(stdscr) -> None:
 def doctor_lines() -> list[str]:
     manager, executable = package_manager()
     checks = [
+        ("TermiCore", VERSION),
         ("Python version", platform.python_version() + (" (OK)" if sys.version_info >= MIN_PYTHON else " (TOO OLD)")),
         ("Terminal", "interactive" if sys.stdin.isatty() and sys.stdout.isatty() else "not interactive"),
         ("Package manager", f"{manager} ({executable})" if manager else "not detected"),
-        ("systemctl", "available" if have("systemctl") else "not found"),
-        ("ip", "available" if have("ip") else "not found"),
-        ("ss", "available" if have("ss") else "not found"),
-        ("lsblk", "available" if have("lsblk") else "not found"),
+        ("systemd", "available" if have("systemctl") else "not found"),
+        ("iproute2", "available" if have("ip") else "not found"),
+        ("Socket tools", "available" if have("ss") else "not found"),
+        ("Disk tools", "available" if have("lsblk") else "not found"),
+        ("Process tools", "available" if have("ps") else "not found"),
         ("sudo", "available" if have("sudo") else "not found"),
+        ("CPU telemetry", "available" if cpu_counters() else "not exposed"),
+        ("Memory telemetry", f"{memory_percent():.1f}% used"),
+        ("Temperature", temperature_text()),
+        ("Battery", battery_text()),
     ]
-    return [f"{name:<18} {value}" for name, value in checks]
+    return [f"{name:<19} {value}" for name, value in checks]
 
 
 def main_menu(stdscr) -> None:
     options = [
+        "Live system monitor",
         "System overview",
         "Hardware information",
         "Processes",
@@ -684,11 +930,13 @@ def main_menu(stdscr) -> None:
         "System logs",
         "Security overview",
         "Maintenance",
+        "Export system report (JSON)",
         "Diagnostics",
         "About / Help",
         "Exit",
     ]
     handlers = [
+        lambda: live_monitor(stdscr),
         lambda: show_text(stdscr, "System overview", dashboard_lines()),
         lambda: show_text(stdscr, "Hardware", hardware_lines()),
         lambda: do_processes(stdscr),
@@ -699,24 +947,27 @@ def main_menu(stdscr) -> None:
         lambda: do_logs(stdscr),
         lambda: do_security(stdscr),
         lambda: do_maintenance(stdscr),
+        lambda: show_text(stdscr, "System report exported", [str(export_report()), "", "The JSON report is saved locally and is not uploaded automatically.", "Review it before sharing because it contains host and system details."]),
         lambda: show_text(stdscr, "Diagnostics", doctor_lines()),
         lambda: show_text(stdscr, "About / Help", [
             f"{APP_NAME} v{VERSION}",
-            "A lightweight terminal control center for Linux.",
+            "A lightweight Linux terminal control center.",
+            "",
+            "V2: live CPU/RAM/network monitor, temperature and battery sensors, DNS lookup, JSON reports, and safer package workflows.",
             "",
             "Navigation: Arrow keys or J/K, Enter to select, Q to go back.",
-            "Most administrative actions ask for the exact word YES before running.",
-            "The app does not need root privileges for its normal dashboard and read-only views.",
+            "Most administrative actions require typing YES before running.",
+            "Package managers keep their own transaction confirmation prompts.",
             "",
             "Supported package managers: apt, pacman, dnf, zypper, apk.",
             "Requires Python 3.9+ and a terminal with curses support.",
             "",
-            "Project: TermiCore",
+            "Project: https://github.com/abduali-dev/TermiCore",
         ]),
     ]
     while True:
         selected = choose(stdscr, "Linux Control Center", options)
-        if selected is None or selected == 12:
+        if selected is None or selected == 14:
             return
         handlers[selected]()
 
@@ -744,13 +995,12 @@ def _curses_entry(stdscr) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        prog="termicore",
-        description="A lightweight Linux terminal control center.",
-    )
+    parser = argparse.ArgumentParser(prog="termicore", description="A lightweight Linux terminal control center.")
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
     parser.add_argument("--doctor", action="store_true", help="print environment diagnostics and exit")
     parser.add_argument("--info", action="store_true", help="print a system overview and exit")
+    parser.add_argument("--check-updates", action="store_true", help="check available package updates without installing them")
+    parser.add_argument("--export-report", nargs="?", const="", metavar="PATH", help="export a local JSON system report (optional output path)")
     return parser.parse_args()
 
 
@@ -760,15 +1010,31 @@ def cli() -> int:
         print(f"TermiCore requires Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]} or newer.", file=sys.stderr)
         return 2
     if args.doctor:
-        print("TermiCore diagnostics")
-        print("=====================")
+        print("TermiCore diagnostics\n=====================")
         print("\n".join(doctor_lines()))
         return 0
     if args.info:
-        print("TermiCore — System overview")
-        print("===========================")
+        print("TermiCore — System overview\n===========================")
         print("\n".join(dashboard_lines()))
         return 0
+    if args.check_updates:
+        print("TermiCore — Available package updates (read-only)\n================================================")
+        print("\n".join(update_check_lines()))
+        return 0
+    if args.export_report is not None:
+        try:
+            if args.export_report:
+                destination = Path(args.export_report).expanduser()
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text(json.dumps(report_data(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            else:
+                destination = export_report()
+            print(f"System report saved: {destination}")
+            print("Review the report before sharing; it contains local system details.")
+            return 0
+        except OSError as exc:
+            print(f"Could not export report: {exc}", file=sys.stderr)
+            return 1
     try:
         run_ui()
         return 0
