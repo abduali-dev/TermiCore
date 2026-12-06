@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import curses
 import datetime as dt
+import html
 import json
 import os
 import platform
@@ -21,7 +22,7 @@ from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
 APP_NAME = "TermiCore"
-VERSION = "3.0.0"
+VERSION = "4.0.0"
 MIN_PYTHON = (3, 9)
 
 
@@ -381,6 +382,207 @@ def cpu_usage(previous: Optional[tuple[int, int]], current: Optional[tuple[int, 
     return max(0.0, min(100.0, (1.0 - idle_delta / total_delta) * 100.0))
 
 
+
+def swap_info() -> tuple[str, str, float]:
+    """Return used/total swap and percent used from /proc/meminfo."""
+    values: dict[str, int] = {}
+    for line in read_text("/proc/meminfo", "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            values[parts[0].rstrip(":")] = int(parts[1]) * 1024
+    total = values.get("SwapTotal", 0)
+    free = values.get("SwapFree", 0)
+    if total <= 0:
+        return "0 B", "0 B", 0.0
+    used = max(0, total - free)
+    percent = used / total * 100.0
+    return f"{used / 1024**3:.2f} GiB", f"{total / 1024**3:.2f} GiB", percent
+
+
+def performance_snapshot_data() -> list[dict[str, str]]:
+    """Create cautious, read-only performance observations."""
+    rows: list[dict[str, str]] = []
+    cores = max(1, os.cpu_count() or 1)
+    try:
+        load = os.getloadavg()
+        load_text = ", ".join(f"{value:.2f}" for value in load)
+        per_core = load[0] / cores
+        load_status = "WARN" if per_core >= 1.5 else "INFO" if per_core >= 1.0 else "OK"
+        rows.append({"name": "Load average", "status": load_status,
+                     "detail": f"{load_text} across {cores} logical CPU(s); 1-minute load/core {per_core:.2f}"})
+    except (AttributeError, OSError):
+        rows.append({"name": "Load average", "status": "INFO", "detail": "Not available on this platform"})
+
+    mem = memory_percent()
+    rows.append({"name": "Memory pressure", "status": "WARN" if mem >= 92 else "INFO" if mem >= 82 else "OK",
+                 "detail": f"{mem:.1f}% used"})
+
+    swap_used, swap_total, swap_pct = swap_info()
+    rows.append({"name": "Swap", "status": "WARN" if swap_pct >= 95 else "INFO" if swap_pct >= 80 else "OK",
+                 "detail": f"{swap_used} used / {swap_total} total ({swap_pct:.1f}% used)"})
+
+    disk = shutil.disk_usage("/")
+    disk_pct = (disk.used / disk.total * 100.0) if disk.total else 0.0
+    rows.append({"name": "Root disk space", "status": "WARN" if disk_pct >= 95 else "INFO" if disk_pct >= 85 else "OK",
+                 "detail": f"{disk_pct:.1f}% used; {disk.free / 1024**3:.1f} GiB free"})
+
+    temp = temperature_text()
+    match = re.search(r"(\d+(?:\.\d+)?)\s*°?C", temp)
+    if match:
+        value = float(match.group(1))
+        rows.append({"name": "Temperature", "status": "WARN" if value >= 90 else "INFO" if value >= 80 else "OK",
+                     "detail": f"{value:.0f} °C (highest readable sensor)"})
+    else:
+        rows.append({"name": "Temperature", "status": "INFO", "detail": temp})
+
+    rows.append({"name": "CPU count", "status": "OK", "detail": f"{cores} logical CPU(s) detected"})
+    return rows
+
+
+def performance_lines() -> list[str]:
+    observations = performance_snapshot_data()
+    lines = ["PERFORMANCE SNAPSHOT", "=" * 20, "", "Status  Metric                  Observation", "------  ----------------------  ----------------------------------------"]
+    for item in observations:
+        lines.append(f"{item['status']:<6}  {item['name']:<22}  {item['detail']}")
+    warnings = [item for item in observations if item["status"] == "WARN"]
+    notes = [item for item in observations if item["status"] == "INFO"]
+    lines += ["", f"Checks needing attention: {len(warnings)}", f"Informational / unavailable checks: {len(notes)}", ""]
+    if warnings:
+        lines.append("Suggested next steps:")
+        for item in warnings:
+            if item["name"] == "Memory pressure":
+                lines.append("- Inspect the process list sorted by memory; close only applications you recognize.")
+            elif item["name"] == "Swap":
+                lines.append("- Check memory-heavy processes and whether the system is actively swapping.")
+            elif item["name"] == "Root disk space":
+                lines.append("- Review large files and package caches manually before removing anything.")
+            elif item["name"] == "Temperature":
+                lines.append("- Check cooling, airflow and CPU load; temperature readings depend on available sensors.")
+            elif item["name"] == "Load average":
+                lines.append("- Inspect CPU-heavy processes and check whether the workload is expected.")
+    else:
+        lines.append("No high-priority performance warning was detected by these basic checks.")
+    lines += ["", "This is a lightweight heuristic snapshot, not a benchmark or diagnosis. No settings were changed."]
+    return lines
+
+
+def battery_detail_lines() -> list[str]:
+    """Read extended battery properties from sysfs without changing power settings."""
+    batteries = []
+    for path in sorted(Path("/sys/class/power_supply").glob("*")):
+        try:
+            kind = (path / "type").read_text(encoding="ascii").strip().lower()
+        except OSError:
+            continue
+        if kind != "battery":
+            continue
+        batteries.append(path)
+    if not batteries:
+        return ["No battery was detected.", "Desktop systems normally do not expose battery telemetry."]
+
+    lines: list[str] = []
+    labels = {
+        "manufacturer": "Manufacturer", "model_name": "Model", "technology": "Technology",
+        "status": "Status", "capacity": "Charge", "cycle_count": "Cycle count",
+        "voltage_now": "Voltage", "current_now": "Current", "power_now": "Power",
+        "energy_now": "Energy now", "energy_full": "Full energy", "energy_full_design": "Design energy",
+        "charge_now": "Charge now", "charge_full": "Full charge", "charge_full_design": "Design charge",
+        "temp": "Temperature",
+    }
+    for index, battery in enumerate(batteries, start=1):
+        if index > 1:
+            lines.append("")
+        lines += [f"BATTERY {battery.name}", "-" * (8 + len(battery.name))]
+        for filename, label in labels.items():
+            value = read_text(str(battery / filename), "").strip()
+            if not value:
+                continue
+            if filename in {"voltage_now", "current_now", "power_now", "energy_now", "energy_full", "energy_full_design", "charge_now", "charge_full", "charge_full_design", "temp"}:
+                try:
+                    number = int(value)
+                    if filename.startswith("voltage"):
+                        value = f"{number / 1_000_000:.2f} V"
+                    elif filename.startswith("current"):
+                        value = f"{number / 1_000_000:.2f} A"
+                    elif filename.startswith("power"):
+                        value = f"{number / 1_000_000:.2f} W"
+                    elif filename.startswith("energy"):
+                        value = f"{number / 1_000_000:.2f} Wh"
+                    elif filename.startswith("charge"):
+                        value = f"{number / 1_000_000:.2f} Ah"
+                    elif filename == "temp":
+                        value = f"{number / 10:.1f} °C"
+                except ValueError:
+                    pass
+            lines.append(f"{label:<18} {value}")
+        try:
+            full_path = battery / "energy_full"
+            design_path = battery / "energy_full_design"
+            if full_path.exists() and design_path.exists():
+                full = int(full_path.read_text().strip())
+                design = int(design_path.read_text().strip())
+                if design > 0:
+                    lines.append(f"Estimated capacity  {min(100.0, full / design * 100.0):.1f}% of design capacity")
+        except (OSError, ValueError):
+            pass
+    lines += ["", "Values depend on kernel and hardware support; missing fields are omitted."]
+    return lines
+
+
+def installed_packages_command(manager: str) -> Optional[list[str]]:
+    """Return a read-only installed-package inventory command."""
+    commands = {
+        "apt": ["dpkg-query", "-W", "-f=${binary:Package}\\t${Version}\\n"],
+        "pacman": ["pacman", "-Q"],
+        "dnf": ["rpm", "-qa", "--qf", "%{NAME}\\t%{VERSION}-%{RELEASE}\\n"],
+        "zypper": ["rpm", "-qa", "--qf", "%{NAME}\\t%{VERSION}-%{RELEASE}\\n"],
+        "apk": ["apk", "info", "-v"],
+    }
+    command = commands.get(manager)
+    if not command or not have(command[0]):
+        return None
+    return command
+
+
+def installed_packages_lines(query: str = "", limit: int = 250) -> list[str]:
+    manager, _ = package_manager()
+    if not manager:
+        return ["No supported package manager was detected."]
+    command = installed_packages_command(manager)
+    if command is None:
+        return [f"Installed package listing is unavailable for {manager} on this system."]
+    output = run_capture(command, timeout=45)
+    if output.startswith("Required command not found:") or output.startswith("Command timed out"):
+        return [output]
+    needle = query.casefold().strip()
+    entries = [line.rstrip() for line in output.splitlines() if line.strip() and not line.startswith("[Exit code:")]
+    if needle:
+        entries = [line for line in entries if needle in line.casefold()]
+    count = len(entries)
+    cap = max(1, min(limit, 2000))
+    shown = entries[:cap]
+    title = f"Installed packages ({manager}) — {count} match(es)"
+    if needle:
+        title += f" for {query!r}"
+    return [title, "=" * min(len(title), 72), "", *shown,
+            "", f"Showing {len(shown)} of {count} matching package(s).", "Inventory is read-only; no packages were changed."]
+
+
+def all_service_units_lines() -> list[str]:
+    if not have("systemctl"):
+        return ["systemctl is not available. This system may not use systemd."]
+    return ["ALL SERVICE UNITS", "=================", *run_capture(
+        ["systemctl", "list-unit-files", "--type=service", "--no-pager"], timeout=25
+    ).splitlines()]
+
+
+def timer_lines() -> list[str]:
+    if not have("systemctl"):
+        return ["systemctl is not available. This system may not use systemd."]
+    return ["SYSTEMD TIMERS", "==============", *run_capture(
+        ["systemctl", "list-timers", "--all", "--no-pager", "--plain"], timeout=25
+    ).splitlines()]
+
 def temperature_text() -> str:
     """Read a plausible CPU/system temperature from Linux thermal sysfs when exposed."""
     candidates: list[float] = []
@@ -672,6 +874,7 @@ def report_data() -> dict[str, object]:
             "python": platform.python_version(),
         },
         "health_checks": health_snapshot_data(),
+        "performance_checks": performance_snapshot_data(),
         "notes": [
             "This report is saved locally and is not uploaded by TermiCore.",
             "Review the hostname and system details before sharing the file publicly.",
@@ -688,6 +891,58 @@ def export_report() -> Path:
     destination.write_text(json.dumps(report_data(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return destination
 
+
+
+def export_html_report(destination: Optional[Path] = None) -> Path:
+    """Write a self-contained HTML report; no remote assets or data uploads."""
+    if destination is None:
+        report_dir = Path.home() / ".local" / "share" / "termicore" / "reports"
+        stamp = dt.datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
+        destination = report_dir / f"termicore-report-{stamp}.html"
+    destination = destination.expanduser()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    data = report_data()
+    system = data.get("system", {})
+    health = data.get("health_checks", [])
+    performance = data.get("performance_checks", [])
+
+    def esc(value: object) -> str:
+        return html.escape(str(value), quote=True)
+
+    system_rows = "".join(
+        f"<tr><th>{esc(key.replace('_', ' ').title())}</th><td>{esc(value)}</td></tr>"
+        for key, value in system.items()
+    )
+    health_rows = "".join(
+        f"<tr><td>{esc(item.get('name', ''))}</td><td class=\"status {esc(item.get('status', 'INFO').lower())}\">{esc(item.get('status', 'INFO'))}</td><td>{esc(item.get('detail', ''))}</td></tr>"
+        for item in health
+    )
+    performance_rows = "".join(
+        f"<tr><td>{esc(item.get('name', ''))}</td><td class=\"status {esc(item.get('status', 'INFO').lower())}\">{esc(item.get('status', 'INFO'))}</td><td>{esc(item.get('detail', ''))}</td></tr>"
+        for item in performance
+    )
+    generated = esc(data.get("generated_at", ""))
+    page = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TermiCore {esc(VERSION)} — System report</title>
+<style>
+:root{{color-scheme:dark;--bg:#0b0d10;--panel:#14181e;--line:#28313c;--text:#e8edf2;--muted:#9aa7b5;--accent:#53c5d5;--ok:#55c58b;--warn:#f0b35a;--info:#88a6c7}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 system-ui,-apple-system,sans-serif}}
+main{{max-width:1050px;margin:40px auto;padding:0 20px}}header{{border-bottom:1px solid var(--line);padding-bottom:22px;margin-bottom:26px}}
+h1{{font-size:30px;margin:0 0 5px}}h2{{font-size:19px;margin:0 0 14px}}.muted{{color:var(--muted)}}
+section{{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px;margin:18px 0;overflow-x:auto}}
+table{{width:100%;border-collapse:collapse;text-align:left}}td,th{{padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}}th{{width:28%;color:var(--muted);font-weight:600}}tr:last-child td,tr:last-child th{{border-bottom:0}}
+.status{{font-weight:700}}.ok{{color:var(--ok)}}.warn{{color:var(--warn)}}.info{{color:var(--info)}}footer{{margin:26px 0;color:var(--muted);font-size:13px}}
+@media(max-width:650px){{main{{margin:20px auto;padding:0 12px}}section{{padding:14px}}td,th{{padding:8px}}}}
+</style></head><body><main>
+<header><h1>TermiCore <span class="muted">v{esc(VERSION)}</span></h1><div class="muted">Local Linux system report · Generated {generated}</div></header>
+<section><h2>System overview</h2><table>{system_rows}</table></section>
+<section><h2>System health</h2><table><thead><tr><th>Check</th><th>Status</th><th>Details</th></tr></thead><tbody>{health_rows}</tbody></table></section>
+<section><h2>Performance snapshot</h2><table><thead><tr><th>Metric</th><th>Status</th><th>Observation</th></tr></thead><tbody>{performance_rows}</tbody></table></section>
+<footer>This report was generated locally by TermiCore. It was not uploaded automatically. Review hostname and system details before sharing. Health and performance checks are basic observations, not a security audit or benchmark.</footer>
+</main></body></html>"""
+    destination.write_text(page, encoding="utf-8")
+    return destination
 
 def wrap_lines(lines: Iterable[str], width: int) -> list[str]:
     result: list[str] = []
@@ -890,6 +1145,15 @@ def do_processes(stdscr) -> None:
         show_text(stdscr, "Process signal error", [str(exc)])
 
 
+
+def do_power(stdscr) -> None:
+    action = choose(stdscr, "Power and battery", ["Battery details", "Power status summary"])
+    if action == 0:
+        show_text(stdscr, "Battery details", battery_detail_lines())
+    elif action == 1:
+        show_text(stdscr, "Power status", [f"Battery: {battery_text()}", f"Uptime: {uptime_text()}", "", "TermiCore does not change power profiles or suspend settings."])
+
+
 def do_storage(stdscr) -> None:
     action = choose(stdscr, "Storage", ["Block devices and partitions", "Filesystem usage"])
     if action == 0:
@@ -936,26 +1200,32 @@ def do_services(stdscr) -> None:
     if not have("systemctl"):
         show_text(stdscr, "Services", ["systemctl is not available on this system."])
         return
-    options = ["Show running services", "Show service status", "Start a service", "Stop a service", "Restart a service", "Enable a service at boot", "Disable a service at boot"]
+    options = ["Show running services", "Show all service units", "Show systemd timers", "Show service status", "Start a service", "Stop a service", "Restart a service", "Enable a service at boot", "Disable a service at boot"]
     action = choose(stdscr, "Services", options)
     if action is None:
         return
     if action == 0:
         show_text(stdscr, "Running services", service_list())
         return
+    if action == 1:
+        show_text(stdscr, "All service units", all_service_units_lines())
+        return
+    if action == 2:
+        show_text(stdscr, "Systemd timers", timer_lines())
+        return
     service = prompt(stdscr, "Enter service unit name (example: ssh.service):")
     if not validate_name(service):
         show_text(stdscr, "Invalid service name", ["Use a valid unit name containing letters, digits, dot, underscore, @, colon, slash, plus, or hyphen."])
         return
-    if action == 1:
+    if action == 3:
         show_command(stdscr, f"Status: {service}", ["systemctl", "status", service, "--no-pager"], timeout=15)
         return
     operations = {
-        2: ("start", "Start"),
-        3: ("stop", "Stop"),
-        4: ("restart", "Restart"),
-        5: ("enable", "Enable"),
-        6: ("disable", "Disable"),
+        4: ("start", "Start"),
+        5: ("stop", "Stop"),
+        6: ("restart", "Restart"),
+        7: ("enable", "Enable"),
+        8: ("disable", "Disable"),
     }
     operation, label = operations[action]
     if not confirm(stdscr, f"{label} {service}?"):
@@ -997,7 +1267,7 @@ def do_packages(stdscr) -> None:
     if not manager:
         show_text(stdscr, "Packages", ["No supported package manager was detected.", "Supported: apt, pacman, dnf, zypper, apk."])
         return
-    options = ["Search packages", "Check for available updates (read-only)", "Upgrade installed packages", "Install a package", "Remove a package"]
+    options = ["Search packages", "List installed packages", "Check for available updates (read-only)", "Upgrade installed packages", "Install a package", "Remove a package"]
     action = choose(stdscr, f"Packages ({manager})", options)
     if action is None:
         return
@@ -1009,17 +1279,24 @@ def do_packages(stdscr) -> None:
         show_command(stdscr, f"Package search: {query}", package_search_command(manager, query), timeout=30)
         return
     if action == 1:
+        query = prompt(stdscr, "Optional filter (leave blank to list all):")
+        if len(query) > 128 or any(ord(char) < 32 for char in query):
+            show_text(stdscr, "Installed packages", ["The filter must be 128 characters or fewer."])
+            return
+        show_text(stdscr, "Installed packages", installed_packages_lines(query))
+        return
+    if action == 2:
         show_text(stdscr, "Available package updates", update_check_lines())
         return
-    if action in (3, 4):
+    if action in (4, 5):
         package = prompt(stdscr, "Package name:")
         if not validate_name(package):
             show_text(stdscr, "Invalid package name", ["Enter a valid package name."])
             return
-        label = "Install" if action == 3 else "Remove"
+        label = "Install" if action == 4 else "Remove"
         if not confirm(stdscr, f"{label} package {package} using {manager}?"):
             return
-        operation = "install" if action == 3 else "remove"
+        operation = "install" if action == 4 else "remove"
         try:
             run_interactive(stdscr, privileged(package_action_command(manager, operation, package)), f"{label} {package}")
         except RuntimeError as exc:
@@ -1101,6 +1378,8 @@ def doctor_lines() -> list[str]:
         ("Memory telemetry", f"{memory_percent():.1f}% used"),
         ("Temperature", temperature_text()),
         ("Battery", battery_text()),
+        ("Installed-package inventory", "available" if installed_packages_command(package_manager()[0] or "") else "not available"),
+        ("HTML report", "available (standard library)"),
     ]
     return [f"{name:<19} {value}" for name, value in checks]
 
@@ -1108,24 +1387,28 @@ def doctor_lines() -> list[str]:
 def main_menu(stdscr) -> None:
     options = [
         "System health snapshot",
+        "Performance advisor",
         "Live system monitor",
         "System overview",
         "Hardware information",
         "Process manager",
         "Storage and disks",
         "Network tools",
-        "Services (systemd)",
-        "Packages and updates",
+        "Services and systemd timers",
+        "Packages and installed applications",
         "System logs",
         "Security overview",
+        "Power and battery details",
         "Maintenance",
         "Export system report (JSON)",
+        "Export system report (HTML)",
         "Diagnostics",
         "About / Help",
         "Exit",
     ]
     handlers = [
         lambda: show_text(stdscr, "System health", health_report_lines()),
+        lambda: show_text(stdscr, "Performance advisor", performance_lines()),
         lambda: live_monitor(stdscr),
         lambda: show_text(stdscr, "System overview", dashboard_lines()),
         lambda: show_text(stdscr, "Hardware", hardware_lines()),
@@ -1136,14 +1419,16 @@ def main_menu(stdscr) -> None:
         lambda: do_packages(stdscr),
         lambda: do_logs(stdscr),
         lambda: do_security(stdscr),
+        lambda: do_power(stdscr),
         lambda: do_maintenance(stdscr),
         lambda: show_text(stdscr, "System report exported", [str(export_report()), "", "The JSON report is saved locally and is not uploaded automatically.", "Review it before sharing because it contains host and system details."]),
+        lambda: show_text(stdscr, "HTML report exported", [str(export_html_report()), "", "The self-contained HTML report is saved locally.", "No remote fonts, scripts or network requests are used."]),
         lambda: show_text(stdscr, "Diagnostics", doctor_lines()),
         lambda: show_text(stdscr, "About / Help", [
             f"{APP_NAME} v{VERSION}",
             "A lightweight Linux terminal control center.",
             "",
-            "V3: health snapshot, process explorer, network diagnostics, expanded JSON reports, and safer administration.",
+            "V4: performance insights, installed-package inventory, expanded systemd views, battery details and offline HTML reports.",
             "",
             "Navigation: Arrow keys or J/K, Enter to select, Q to go back.",
             "Administrative actions require typing YES before running.",
@@ -1151,13 +1436,14 @@ def main_menu(stdscr) -> None:
             "",
             "Supported package managers: apt, pacman, dnf, zypper, apk.",
             "Requires Python 3.9+ and a terminal with curses support.",
+            "Reports remain local unless you share them yourself.",
             "",
             "Project: https://github.com/abduali-dev/TermiCore",
         ]),
     ]
     while True:
         selected = choose(stdscr, "Linux Control Center", options)
-        if selected is None or selected == 15:
+        if selected is None or selected == len(options) - 1:
             return
         handlers[selected]()
 
@@ -1192,8 +1478,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--health", action="store_true", help="print a read-only system health snapshot and exit")
     parser.add_argument("--processes", action="store_true", help="print top processes by CPU and exit")
     parser.add_argument("--network-info", action="store_true", help="print network diagnostics and exit")
+    parser.add_argument("--performance", action="store_true", help="print read-only performance observations and exit")
+    parser.add_argument("--installed-packages", nargs="?", const="", metavar="QUERY", help="list installed packages; optionally filter by QUERY")
     parser.add_argument("--check-updates", action="store_true", help="check available package updates without installing them")
     parser.add_argument("--export-report", nargs="?", const="", metavar="PATH", help="export a local JSON system report (optional output path)")
+    parser.add_argument("--export-html", nargs="?", const="", metavar="PATH", help="export a self-contained local HTML report (optional output path)")
     return parser.parse_args()
 
 
@@ -1222,6 +1511,14 @@ def cli() -> int:
         print("TermiCore — Network diagnostics\n================================")
         print("\n".join(network_diagnostics_lines()))
         return 0
+    if args.performance:
+        print("TermiCore — Performance snapshot\n==================================")
+        print("\n".join(performance_lines()))
+        return 0
+    if args.installed_packages is not None:
+        print("TermiCore — Installed packages (read-only)\n==========================================")
+        print("\n".join(installed_packages_lines(args.installed_packages)))
+        return 0
     if args.check_updates:
         print("TermiCore — Available package updates (read-only)\n================================================")
         print("\n".join(update_check_lines()))
@@ -1239,6 +1536,16 @@ def cli() -> int:
             return 0
         except OSError as exc:
             print(f"Could not export report: {exc}", file=sys.stderr)
+            return 1
+    if args.export_html is not None:
+        try:
+            destination = Path(args.export_html).expanduser() if args.export_html else None
+            saved = export_html_report(destination)
+            print(f"HTML system report saved: {saved}")
+            print("The report is self-contained and local; review it before sharing.")
+            return 0
+        except OSError as exc:
+            print(f"Could not export HTML report: {exc}", file=sys.stderr)
             return 1
     try:
         run_ui()

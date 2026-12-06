@@ -1,5 +1,16 @@
 # Changelog
 
+## 4.0.0 — 2026-12-06
+
+- Added a read-only performance advisor for CPU load, memory, swap, root-disk space and temperature observations.
+- Added installed-package inventory with optional text filtering for APT, pacman, DNF, Zypper and APK systems.
+- Expanded systemd views with all service units and systemd timers.
+- Added extended battery telemetry from sysfs, including energy/charge values and estimated design capacity when available.
+- Added self-contained offline HTML system reports alongside JSON reports.
+- Added `--performance`, `--installed-packages [QUERY]` and `--export-html [PATH]` CLI options.
+- Included performance observations in JSON/HTML reports.
+- Expanded tests, diagnostics and documentation.
+
 ## 3.0.0 — 2026-12-03
 
 - Added a System Health snapshot for root disk usage, memory, available thermal readings, battery level, failed systemd units and detectable firewall status.
