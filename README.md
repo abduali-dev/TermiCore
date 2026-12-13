@@ -1,8 +1,15 @@
 # TermiCore
 
-**TermiCore 5.0.0 — a lightweight Linux terminal control center.**
+**TermiCore 6.0.0 — a lightweight Linux terminal control center.**
 
 A keyboard-driven TUI for Linux monitoring, administration and diagnostics. Written for Python 3.9+ using the standard library only: no `pip install` and no third-party Python dependencies.
+
+## What's new in 6.0.0
+
+- **SSH security baseline:** inspect effective OpenSSH server settings with `sshd -T`; flag root login, password authentication and unusually high authentication-attempt limits. This is read-only and is not a full security audit.
+- **Privacy-redacted support bundles:** export a local ZIP containing system, health, network-summary and diagnostic information. Common hostname, username, home-directory, IPv4, MAC-address and email patterns are redacted.
+- **Data-minimizing support export:** bundles intentionally exclude journal logs, shell history, environment variables, browser data, documents, credentials, private keys and personal files; review every bundle manually before sharing.
+- **New CLI options:** `--security`, `--ssh-check` and `--export-bundle [PATH]`.
 
 ## What's new in 5.0.0
 
@@ -35,9 +42,9 @@ A keyboard-driven TUI for Linux monitoring, administration and diagnostics. Writ
 - Services: systemd units and timers or OpenRC services and runlevels; status, start, stop, restart and boot enablement.
 - Packages: search, installed-package inventory, update check, install, remove and upgrade.
 - Logs: recent journal entries and kernel warnings/errors.
-- Security overview: firewall tools, listening sockets, SSH status and failed systemd / crashed OpenRC services.
+- Security overview: firewall tools, listening sockets, SSH status and effective OpenSSH authentication baseline, plus failed systemd / crashed OpenRC services.
 - Maintenance: package-cache cleanup.
-- Local JSON and self-contained HTML system reports.
+- Local JSON and self-contained HTML system reports, plus privacy-redacted support ZIP bundles.
 
 ### Supported package managers
 
@@ -99,9 +106,13 @@ termicore --export-report
 termicore --export-report ./termicore-report.json
 termicore --export-html
 termicore --export-html ./termicore-report.html
+termicore --security
+termicore --ssh-check
+termicore --export-bundle
+termicore --export-bundle ./termicore-support.zip
 ```
 
-Reports are saved by default to `~/.local/share/termicore/reports/`. They contain local machine details, including hostname; review them before sharing. TermiCore does not upload reports.
+Reports and support bundles are saved by default to `~/.local/share/termicore/reports/`. JSON/HTML reports include local machine details. Support bundles redact common identifiers but redaction is best-effort; review them manually before sharing. TermiCore does not upload reports.
 
 ## Controls
 
@@ -124,7 +135,7 @@ Reports are saved by default to `~/.local/share/termicore/reports/`. They contai
 - Process signalling blocks PID 1 and TermiCore's own PID. `SIGKILL` requires an additional explicit confirmation.
 - The app does not format disks, edit partitions, change bootloaders, delete personal files or change firewall rules.
 - Performance and health summaries are basic local observations, not a benchmark, complete security audit or vulnerability scanner.
-- JSON and HTML reports stay on the local machine unless the user chooses to share them.
+- JSON, HTML and support-bundle exports stay on the local machine unless the user chooses to share them. Support-bundle redaction is best-effort and must not be treated as a guarantee that all sensitive information has been removed.
 
 **Important:** System upgrades and process termination can interrupt work or change system behavior. Review prompts carefully and keep backups of important data.
 
@@ -153,6 +164,8 @@ python3 termicore.py --health
 python3 termicore.py --performance
 python3 termicore.py --processes
 python3 termicore.py --network-info
+python3 termicore.py --security
+python3 termicore.py --ssh-check
 ```
 
 ## Troubleshooting
@@ -164,6 +177,8 @@ python3 termicore.py --network-info
 - **Gentoo update check:** it previews against the existing repository metadata. Use the separate Portage sync action to refresh repository metadata before upgrading.
 - **Gentoo package removal:** TermiCore uses dependency-aware `emerge --depclean --ask`; review the Portage removal plan carefully before accepting it.
 - **OpenRC services:** timers are not exposed as systemd timer units on OpenRC. Service membership is shown by runlevel, and changes to the `default` runlevel require confirmation.
+- **SSH baseline:** the check uses effective settings from `sshd -T` when OpenSSH server is installed. It does not change `sshd_config`, validate every SSH policy, or replace a security audit.
+- **Support bundles:** common identifiers are redacted on a best-effort basis. Inspect the ZIP before sharing; no automatic upload occurs.
 - **Temperature unavailable:** not every kernel/driver exposes a readable thermal sensor.
 - **Battery fields are missing:** support depends on the laptop firmware and Linux power-supply driver.
 - **Terminal is too small:** increase the terminal size and restart TermiCore.

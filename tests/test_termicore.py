@@ -13,9 +13,9 @@ assert spec and spec.loader
 spec.loader.exec_module(termicore)
 
 
-class TermiCoreV5Tests(unittest.TestCase):
+class TermiCoreV6Tests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(termicore.VERSION, "5.0.0")
+        self.assertEqual(termicore.VERSION, "6.0.0")
 
     def test_cpu_usage(self):
         self.assertAlmostEqual(termicore.cpu_usage((100, 80), (200, 130)), 50.0)
@@ -188,7 +188,7 @@ class TermiCoreV5Tests(unittest.TestCase):
             target = Path(tmp) / "report.json"
             target.write_text(json.dumps(termicore.report_data(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             data = json.loads(target.read_text(encoding="utf-8"))
-        self.assertEqual(data["application_version"], "5.0.0")
+        self.assertEqual(data["application_version"], "6.0.0")
         self.assertIn("health_checks", data)
         self.assertIn("performance_checks", data)
         self.assertTrue(any("not uploaded" in note for note in data["notes"]))
@@ -212,6 +212,82 @@ class TermiCoreV5Tests(unittest.TestCase):
         lines = termicore.network_diagnostics_lines()
         self.assertTrue(any("DNS RESOLVERS" in line for line in lines))
         self.assertTrue(any("No network settings were changed" in line for line in lines))
+
+    def test_ssh_check_reports_hardened_effective_settings(self):
+        output = "permitrootlogin no\npasswordauthentication no\nmaxauthtries 4\n"
+        with mock.patch.object(termicore, "have", return_value=True), \
+             mock.patch.object(termicore, "run_capture", return_value=output):
+            result = termicore.ssh_security_check()
+        self.assertEqual(result["status"], "OK")
+        self.assertIn("root login disabled", result["detail"])
+
+    def test_ssh_check_warns_on_root_and_password_authentication(self):
+        output = "permitrootlogin yes\npasswordauthentication yes\nmaxauthtries 8\n"
+        with mock.patch.object(termicore, "have", return_value=True), \
+             mock.patch.object(termicore, "run_capture", return_value=output):
+            result = termicore.ssh_security_check()
+        self.assertEqual(result["status"], "WARN")
+        self.assertIn("PermitRootLogin=yes", result["detail"])
+        self.assertIn("PasswordAuthentication=yes", result["detail"])
+
+    def test_ssh_check_handles_missing_server(self):
+        with mock.patch.object(termicore, "have", return_value=False):
+            result = termicore.ssh_security_check()
+        self.assertEqual(result["status"], "INFO")
+        self.assertIn("not installed", result["detail"])
+
+    def test_health_snapshot_includes_ssh_baseline(self):
+        with mock.patch.object(termicore, "temperature_text", return_value="Unavailable"), \
+             mock.patch.object(termicore, "battery_text", return_value="No battery detected"), \
+             mock.patch.object(termicore, "service_manager", return_value=None), \
+             mock.patch.object(termicore, "ssh_security_check", return_value={"status": "WARN", "detail": "password authentication enabled"}), \
+             mock.patch.object(termicore, "firewall_health", return_value=("INFO", "not detected")):
+            checks = termicore.health_snapshot_data()
+        ssh = next(item for item in checks if item["name"] == "SSH server baseline")
+        self.assertEqual(ssh["status"], "WARN")
+        self.assertIn("password authentication", ssh["detail"])
+
+    def test_support_bundle_redacts_common_identifiers_and_omits_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "support.zip"
+            report = {
+                "application_version": "6.0.0",
+                "system": {"hostname": "test-host", "address": "192.0.2.44", "contact": "person@example.test"},
+            }
+            with mock.patch.object(termicore, "report_data", return_value=report), \
+                 mock.patch.object(termicore, "dashboard_lines", return_value=["Host test-host", "IP 192.0.2.44"]), \
+                 mock.patch.object(termicore, "health_report_lines", return_value=["Health OK"]), \
+                 mock.patch.object(termicore, "doctor_lines", return_value=["Doctor OK"]), \
+                 mock.patch.object(termicore, "network_diagnostics_lines", return_value=["DNS 192.0.2.44"]), \
+                 mock.patch.object(termicore.socket, "gethostname", return_value="test-host"), \
+                 mock.patch.dict(termicore.os.environ, {"USER": "demo-user"}):
+                saved = termicore.export_support_bundle(target)
+            import zipfile
+            with zipfile.ZipFile(saved) as archive:
+                names = set(archive.namelist())
+                combined = "\n".join(archive.read(name).decode("utf-8") for name in names)
+            self.assertIn("README.txt", names)
+            self.assertIn("system-report.json", names)
+            self.assertNotIn("journal.log", names)
+            self.assertNotIn("192.0.2.44", combined)
+            self.assertNotIn("person@example.test", combined)
+            self.assertIn("<IP_ADDRESS>", combined)
+            self.assertIn("<EMAIL>", combined)
+
+    def test_redactor_hides_home_mac_and_username(self):
+        with mock.patch.object(termicore.Path, "home", return_value=Path("/home/demo-user")), \
+             mock.patch.object(termicore.socket, "gethostname", return_value="demo-host"), \
+             mock.patch.dict(termicore.os.environ, {"USER": "demo-user"}):
+            result = termicore.redact_sensitive_text(
+                "demo-host /home/demo-user demo-user 02:00:5e:10:00:00 203.0.113.7"
+            )
+        self.assertNotIn("demo-host", result)
+        self.assertNotIn("/home/demo-user", result)
+        self.assertNotIn("02:00:5e:10:00:00", result)
+        self.assertNotIn("203.0.113.7", result)
+        self.assertIn("<HOME>", result)
+        self.assertIn("<MAC_ADDRESS>", result)
+
 
 
 if __name__ == "__main__":

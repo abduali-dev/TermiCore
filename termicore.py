@@ -18,11 +18,12 @@ import subprocess
 import sys
 import textwrap
 import time
+import zipfile
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
 APP_NAME = "TermiCore"
-VERSION = "5.0.0"
+VERSION = "6.0.0"
 MIN_PYTHON = (3, 9)
 
 
@@ -319,6 +320,67 @@ def log_lines(kernel: bool = False) -> list[str]:
     return run_capture(["journalctl", "-n", "120", "--no-pager", "-o", "short-iso"], timeout=20).splitlines()
 
 
+def ssh_security_check() -> dict[str, str]:
+    """Inspect effective OpenSSH server settings without changing configuration."""
+    if not have("sshd"):
+        return {"status": "INFO", "detail": "OpenSSH server (sshd) is not installed"}
+
+    output = run_capture(["sshd", "-T"], timeout=10)
+    if output.startswith(("Required command not found:", "Command timed out")):
+        return {"status": "INFO", "detail": output}
+    if "[Exit code:" in output:
+        return {"status": "INFO", "detail": "Could not read effective sshd configuration; check sshd -T manually"}
+
+    settings: dict[str, str] = {}
+    for line in output.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2:
+            settings[parts[0].lower()] = parts[1].strip().lower()
+    if not settings:
+        return {"status": "INFO", "detail": "No effective SSH settings were returned by sshd -T"}
+
+    findings: list[str] = []
+    risky = False
+    root_login = settings.get("permitrootlogin")
+    if root_login == "no":
+        findings.append("root login disabled")
+    elif root_login:
+        findings.append(f"PermitRootLogin={root_login}")
+        risky = True
+
+    password_auth = settings.get("passwordauthentication")
+    if password_auth == "no":
+        findings.append("password authentication disabled")
+    elif password_auth:
+        findings.append(f"PasswordAuthentication={password_auth}")
+        risky = True
+
+    max_auth = settings.get("maxauthtries")
+    if max_auth and max_auth.isdigit():
+        tries = int(max_auth)
+        if tries > 6:
+            findings.append(f"MaxAuthTries={tries} (high)")
+            risky = True
+        elif tries > 4:
+            findings.append(f"MaxAuthTries={tries}")
+
+    if not findings:
+        findings.append("No common risky SSH setting was identified")
+    return {"status": "WARN" if risky else "OK", "detail": "; ".join(findings)}
+
+
+def ssh_security_lines() -> list[str]:
+    result = ssh_security_check()
+    lines = ["OPENSSH SERVER CONFIGURATION", "============================", "",
+             f"Status: {result['status']}", result["detail"], ""]
+    if result["status"] == "INFO":
+        lines.append("Install OpenSSH server or inspect sshd configuration manually if this host should accept SSH connections.")
+    else:
+        lines.append("Read-only inspection of effective settings. No SSH configuration was changed.")
+    lines.append("This is a small baseline check, not a complete SSH security audit.")
+    return lines
+
+
 def security_lines() -> list[str]:
     lines = ["BASIC SECURITY CHECK", "====================", ""]
     firewall_found = False
@@ -359,6 +421,8 @@ def security_lines() -> list[str]:
         lines.extend(run_capture(["rc-status", "--crashed"], timeout=15).splitlines())
     else:
         lines += ["", "Service failure summary:", "No supported service manager was detected."]
+    ssh_check = ssh_security_check()
+    lines += ["", "OpenSSH effective configuration:", f"{ssh_check['status']}: {ssh_check['detail']}"]
     lines += ["", "Note: this is a quick local overview, not a full security audit or vulnerability scan."]
     return lines
 
@@ -774,6 +838,9 @@ def health_snapshot_data() -> list[dict[str, str]]:
     else:
         checks.append({"name": "Service manager", "status": "INFO", "detail": "systemd and OpenRC were not detected"})
 
+    ssh_check = ssh_security_check()
+    checks.append({"name": "SSH server baseline", "status": ssh_check["status"], "detail": ssh_check["detail"]})
+
     firewall_status, firewall_detail = firewall_health()
     checks.append({"name": "Firewall", "status": firewall_status, "detail": firewall_detail})
     return checks
@@ -950,6 +1017,71 @@ def package_sync_command(manager: str) -> Optional[list[str]]:
         # emaint is Portage's dedicated repository-maintenance interface.
         return ["emaint", "sync", "--auto"]
     return None
+
+
+def redact_sensitive_text(value: str) -> str:
+    """Redact common personal identifiers before a support bundle is shared."""
+    result = value
+    home = str(Path.home())
+    hostname = socket.gethostname()
+    username = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+    if home and home != "/":
+        result = result.replace(home, "<HOME>")
+    if hostname:
+        result = re.sub(re.escape(hostname), "<HOSTNAME>", result, flags=re.IGNORECASE)
+    if username and len(username) >= 2:
+        result = re.sub(rf"(?<![A-Za-z0-9_.-]){re.escape(username)}(?![A-Za-z0-9_.-])", "<USER>", result)
+    result = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "<IP_ADDRESS>", result)
+    result = re.sub(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b", "<MAC_ADDRESS>", result)
+    result = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "<EMAIL>", result)
+    return result
+
+
+def redact_report_value(value: object) -> object:
+    """Recursively redact strings in a JSON-compatible report structure."""
+    if isinstance(value, str):
+        return redact_sensitive_text(value)
+    if isinstance(value, list):
+        return [redact_report_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): redact_report_value(item) for key, item in value.items()}
+    return value
+
+
+def export_support_bundle(destination: Optional[Path] = None) -> Path:
+    """Create a local, privacy-redacted support ZIP; no personal files or journals are collected."""
+    if destination is None:
+        report_dir = Path.home() / ".local" / "share" / "termicore" / "reports"
+        stamp = dt.datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
+        destination = report_dir / f"termicore-support-{stamp}.zip"
+    destination = destination.expanduser()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    data = redact_report_value(report_data())
+    overview = "\n".join(redact_sensitive_text(line) for line in dashboard_lines())
+    health = "\n".join(redact_sensitive_text(line) for line in health_report_lines())
+    diagnostics = "\n".join(redact_sensitive_text(line) for line in doctor_lines())
+    network = "\n".join(redact_sensitive_text(line) for line in network_diagnostics_lines())
+    readme = (
+        f"TermiCore {VERSION} support bundle\n"
+        "Generated locally. No files were uploaded.\n\n"
+        "Common hostname, username, home-directory, IPv4, MAC-address and email patterns were redacted.\n"
+        "This bundle intentionally excludes journal logs, shell history, environment variables, browser data,\n"
+        "documents, credentials, private keys and personal files. Review every file before sharing.\n"
+        "Redaction is best-effort and cannot guarantee removal of every identifier.\n"
+    )
+    with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("README.txt", readme)
+        archive.writestr("system-report.json", json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        archive.writestr("system-overview.txt", overview + "\n")
+        archive.writestr("health.txt", health + "\n")
+        archive.writestr("diagnostics.txt", diagnostics + "\n")
+        archive.writestr("network-summary.txt", network + "\n")
+    try:
+        destination.chmod(0o600)
+    except OSError:
+        pass
+    return destination
 
 
 def report_data() -> dict[str, object]:
@@ -1574,6 +1706,8 @@ def main_menu(stdscr) -> None:
         "Maintenance",
         "Export system report (JSON)",
         "Export system report (HTML)",
+        "Export privacy-redacted support bundle",
+        "SSH server baseline",
         "Diagnostics",
         "About / Help",
         "Exit",
@@ -1595,12 +1729,14 @@ def main_menu(stdscr) -> None:
         lambda: do_maintenance(stdscr),
         lambda: show_text(stdscr, "System report exported", [str(export_report()), "", "The JSON report is saved locally and is not uploaded automatically.", "Review it before sharing because it contains host and system details."]),
         lambda: show_text(stdscr, "HTML report exported", [str(export_html_report()), "", "The self-contained HTML report is saved locally.", "No remote fonts, scripts or network requests are used."]),
+        lambda: show_text(stdscr, "Support bundle exported", [str(export_support_bundle()), "", "Privacy-redacted local diagnostics ZIP created.", "No journal logs, credentials, shell history or personal files were collected.", "Review the ZIP manually before sharing; redaction cannot guarantee removal of every identifier."]),
+        lambda: show_text(stdscr, "SSH server baseline", ssh_security_lines()),
         lambda: show_text(stdscr, "Diagnostics", doctor_lines()),
         lambda: show_text(stdscr, "About / Help", [
             f"{APP_NAME} v{VERSION}",
             "A lightweight Linux terminal control center.",
             "",
-            "V5: adds native Gentoo Portage detection, inventory, search, update preview and guarded package operations.",
+            "V6: adds a read-only OpenSSH baseline and privacy-redacted support ZIP export.",
             "",
             "Navigation: Arrow keys or J/K, Enter to select, Q to go back.",
             "Administrative actions require typing YES before running.",
@@ -1655,6 +1791,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--check-updates", action="store_true", help="check available package updates without installing them")
     parser.add_argument("--export-report", nargs="?", const="", metavar="PATH", help="export a local JSON system report (optional output path)")
     parser.add_argument("--export-html", nargs="?", const="", metavar="PATH", help="export a self-contained local HTML report (optional output path)")
+    parser.add_argument("--security", action="store_true", help="print read-only security overview including SSH baseline")
+    parser.add_argument("--ssh-check", action="store_true", help="inspect effective OpenSSH server settings without changing them")
+    parser.add_argument("--export-bundle", nargs="?", const="", metavar="PATH", help="export a privacy-redacted local support ZIP (optional output path)")
     return parser.parse_args()
 
 
@@ -1695,6 +1834,24 @@ def cli() -> int:
         print("TermiCore — Available package updates (read-only)\n================================================")
         print("\n".join(update_check_lines()))
         return 0
+    if args.security:
+        print("TermiCore — Security overview\n==============================")
+        print("\n".join(security_lines()))
+        return 0
+    if args.ssh_check:
+        print("TermiCore — OpenSSH baseline\n============================")
+        print("\n".join(ssh_security_lines()))
+        return 0
+    if args.export_bundle is not None:
+        try:
+            destination = Path(args.export_bundle).expanduser() if args.export_bundle else None
+            saved = export_support_bundle(destination)
+            print(f"Privacy-redacted support bundle saved: {saved}")
+            print("Review the ZIP manually before sharing; redaction cannot guarantee removal of every identifier.")
+            return 0
+        except OSError as exc:
+            print(f"Could not export support bundle: {exc}", file=sys.stderr)
+            return 1
     if args.export_report is not None:
         try:
             if args.export_report:

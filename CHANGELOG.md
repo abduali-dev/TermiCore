@@ -1,5 +1,15 @@
 # Changelog
 
+## 6.0.0 — 2026-12-13
+
+- Added a read-only OpenSSH server baseline using effective `sshd -T` settings, checking root login, password authentication and unusually high `MaxAuthTries` values.
+- Added SSH baseline information to the security overview and system-health snapshot.
+- Added a privacy-redacted support ZIP containing local system, health, network-summary and diagnostic data.
+- Support bundles intentionally exclude journal logs, shell history, environment variables, browser data, documents, credentials, private keys and personal files.
+- Added best-effort redaction for hostname, username, home-directory, IPv4, MAC-address and email patterns; bundles receive restrictive user-only file permissions where supported.
+- Added `--security`, `--ssh-check` and `--export-bundle [PATH]` CLI options and matching TUI actions.
+- Expanded README, safety notes and automated tests.
+
 ## 5.0.0 — 2026-12-13
 
 - Added native Gentoo Linux / Portage (`emerge`) package-manager detection, preferring Portage on Gentoo and Gentoo-derived distributions.
