@@ -1,5 +1,18 @@
 # Changelog
 
+## 5.0.0 — 2026-12-13
+
+- Added native Gentoo Linux / Portage (`emerge`) package-manager detection, preferring Portage on Gentoo and Gentoo-derived distributions.
+- Added Gentoo package search and installation using Portage's native commands and confirmation prompts.
+- Added a dependency-aware package removal action using `emerge --depclean --ask` rather than unsafe raw unmerge.
+- Added a read-only `@world` update preview and an explicitly confirmed `@world` upgrade.
+- Added a separately confirmed Portage repository synchronization action; update checks never sync repositories implicitly.
+- Added an installed-package inventory from the Portage VDB at `/var/db/pkg`, without requiring optional helper packages.
+- Added a read-only preview and a confirmed cleanup action for unused Portage dependencies.
+- Disabled generic cache deletion for Gentoo and documented dedicated Portage cache tools instead.
+- Added OpenRC service support alongside systemd: status and runlevel inventory, crashed-service checks, and confirmed start/stop/restart/enable/disable operations.
+- Updated documentation, installer version, diagnostics and automated tests.
+
 ## 4.0.0 — 2026-12-06
 
 - Added a read-only performance advisor for CPU load, memory, swap, root-disk space and temperature observations.

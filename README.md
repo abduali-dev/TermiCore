@@ -1,8 +1,17 @@
 # TermiCore
 
-**TermiCore 4.0.0 — a lightweight Linux terminal control center.**
+**TermiCore 5.0.0 — a lightweight Linux terminal control center.**
 
 A keyboard-driven TUI for Linux monitoring, administration and diagnostics. Written for Python 3.9+ using the standard library only: no `pip install` and no third-party Python dependencies.
+
+## What's new in 5.0.0
+
+- **Gentoo / Portage support:** native `emerge` detection, package search, installation, dependency-aware removal, read-only world-update preview and confirmed world upgrades.
+- **Portage repository sync:** an explicit, separately confirmed action; TermiCore never syncs repositories as a side effect of checking for updates.
+- **Gentoo installed-package inventory:** reads the local Portage VDB (`/var/db/pkg`) directly, so `portage-utils` and `gentoolkit` are not required.
+- **Gentoo dependency maintenance:** preview unused dependencies with `emerge --pretend --depclean`; actual cleanup requires confirmation and Portage's own `--ask` prompt.
+- **Safer cache handling:** Gentoo distfiles and package archives are not deleted by the generic cache-clean action.
+- **OpenRC service management:** detect the active init manager, list service states and runlevels, inspect crashed services, and manage service state / default-runlevel membership with confirmation.
 
 ## What's new in 4.0.0
 
@@ -23,16 +32,16 @@ A keyboard-driven TUI for Linux monitoring, administration and diagnostics. Writ
 - Live monitor: CPU and memory meters, load average, network throughput, temperature, battery status and uptime.
 - Storage: block devices, filesystems, mount points and disk usage.
 - Network: interfaces, routes, listening sockets, ping, DNS lookup and read-only diagnostics.
-- Services: running units, all service units, timers, status, start, stop, restart, enable and disable.
+- Services: systemd units and timers or OpenRC services and runlevels; status, start, stop, restart and boot enablement.
 - Packages: search, installed-package inventory, update check, install, remove and upgrade.
 - Logs: recent journal entries and kernel warnings/errors.
-- Security overview: firewall tools, listening sockets, SSH status and failed systemd services.
+- Security overview: firewall tools, listening sockets, SSH status and failed systemd / crashed OpenRC services.
 - Maintenance: package-cache cleanup.
 - Local JSON and self-contained HTML system reports.
 
 ### Supported package managers
 
-APT (Debian/Ubuntu/Linux Mint), pacman (Arch and derivatives), DNF, Zypper and APK. Some inventory views depend on the package tools installed on the host.
+APT (Debian/Ubuntu/Linux Mint), pacman (Arch and derivatives), DNF, Zypper, APK and Gentoo Portage (`emerge`). Gentoo is detected from `/etc/os-release` so Portage is preferred even if compatibility package managers are installed. Service management supports systemd and OpenRC. Some inventory views depend on local package databases.
 
 ## Requirements
 
@@ -41,7 +50,7 @@ APT (Debian/Ubuntu/Linux Mint), pacman (Arch and derivatives), DNF, Zypper and A
 - Interactive terminal with `curses` support
 - `sudo` for administrative actions when not running as root
 
-Optional utilities enrich the output: `ip`, `ss`, `lsblk`, `ps`, `lspci`, `ping`, `journalctl`, `systemctl`, `nmcli`, `checkupdates`, `dpkg-query` and `rpm`.
+Optional utilities enrich the output: `ip`, `ss`, `lsblk`, `ps`, `lspci`, `ping`, `journalctl`, `systemctl`, `rc-status`, `rc-service`, `rc-update`, `emerge`, `emaint`, `nmcli`, `checkupdates`, `dpkg-query` and `rpm`.
 
 ## Quick start
 
@@ -151,6 +160,10 @@ python3 termicore.py --network-info
 - **`curses` unavailable:** install the terminal/curses support package supplied by your distribution.
 - **`systemctl` unavailable:** service management, timer viewing and journal inspection require systemd; other modules can still work.
 - **Arch update check says `checkupdates` is missing:** install `pacman-contrib`; update checks remain read-only.
+- **Gentoo package inventory:** TermiCore reads `/var/db/pkg`; if the VDB is unavailable, confirm that Portage is installed and the database is readable.
+- **Gentoo update check:** it previews against the existing repository metadata. Use the separate Portage sync action to refresh repository metadata before upgrading.
+- **Gentoo package removal:** TermiCore uses dependency-aware `emerge --depclean --ask`; review the Portage removal plan carefully before accepting it.
+- **OpenRC services:** timers are not exposed as systemd timer units on OpenRC. Service membership is shown by runlevel, and changes to the `default` runlevel require confirmation.
 - **Temperature unavailable:** not every kernel/driver exposes a readable thermal sensor.
 - **Battery fields are missing:** support depends on the laptop firmware and Linux power-supply driver.
 - **Terminal is too small:** increase the terminal size and restart TermiCore.

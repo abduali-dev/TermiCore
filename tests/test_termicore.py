@@ -13,9 +13,9 @@ assert spec and spec.loader
 spec.loader.exec_module(termicore)
 
 
-class TermiCoreV4Tests(unittest.TestCase):
+class TermiCoreV5Tests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(termicore.VERSION, "4.0.0")
+        self.assertEqual(termicore.VERSION, "5.0.0")
 
     def test_cpu_usage(self):
         self.assertAlmostEqual(termicore.cpu_usage((100, 80), (200, 130)), 50.0)
@@ -40,6 +40,88 @@ class TermiCoreV4Tests(unittest.TestCase):
 
     def test_unknown_package_manager_returns_none(self):
         self.assertIsNone(termicore.package_upgrade_command("unknown"))
+
+    def test_gentoo_prefers_emerge(self):
+        with mock.patch.object(termicore, "os_release", return_value={"ID": "gentoo", "ID_LIKE": ""}), \
+             mock.patch.object(termicore, "have", side_effect=lambda command: command == "emerge"):
+            self.assertEqual(termicore.package_manager(), ("emerge", "emerge"))
+
+    def test_gentoo_derivative_detected_from_id_like(self):
+        with mock.patch.object(termicore, "os_release", return_value={"ID": "calculate", "ID_LIKE": "gentoo"}), \
+             mock.patch.object(termicore, "have", side_effect=lambda command: command == "emerge"):
+            self.assertEqual(termicore.package_manager(), ("emerge", "emerge"))
+
+    def test_arch_prefers_pacman_when_emerge_is_also_installed(self):
+        with mock.patch.object(termicore, "os_release", return_value={"ID": "arch", "ID_LIKE": "arch"}), \
+             mock.patch.object(termicore, "have", side_effect=lambda command: command in {"pacman", "emerge"}):
+            self.assertEqual(termicore.package_manager(), ("pacman", "pacman"))
+
+    def test_gentoo_vdb_inventory_and_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for entry in ("app-editors/vim-9.1", "app-shells/bash-5.2", "dev-lang/python-3.12"):
+                (root / entry).mkdir(parents=True)
+            lines = termicore.gentoo_installed_packages_lines("python", database=root)
+        self.assertTrue(any("dev-lang/python-3.12" in line for line in lines))
+        self.assertFalse(any("app-editors/vim" in line for line in lines))
+        self.assertTrue(any("VDB was not modified" in line for line in lines))
+
+    def test_gentoo_update_preview_is_read_only(self):
+        command = termicore.package_update_check_command("emerge")
+        self.assertEqual(command, ["emerge", "--pretend", "--update", "--deep", "--newuse", "@world"])
+        self.assertNotIn("--sync", command)
+        self.assertNotIn("--ask", command)
+
+    def test_gentoo_update_check_explains_sync_is_separate(self):
+        with mock.patch.object(termicore, "package_manager", return_value=("emerge", "emerge")), \
+             mock.patch.object(termicore, "run_capture", return_value="[ebuild] app-editors/vim"):
+            lines = termicore.update_check_lines()
+        self.assertTrue(any("no packages were merged" in line for line in lines))
+        self.assertTrue(any("not synced" in line for line in lines))
+
+    def test_gentoo_upgrade_requires_portage_confirmation(self):
+        command = termicore.package_upgrade_command("emerge")
+        self.assertEqual(command, ["emerge", "--ask", "--update", "--deep", "--newuse", "@world"])
+
+    def test_gentoo_remove_is_dependency_aware(self):
+        command = termicore.package_action_command("emerge", "remove", "app-editors/vim")
+        self.assertEqual(command, ["emerge", "--depclean", "--ask", "app-editors/vim"])
+        self.assertNotIn("--unmerge", command)
+
+    def test_gentoo_install_and_search_commands(self):
+        self.assertEqual(termicore.package_action_command("emerge", "install", "app-editors/vim"),
+                         ["emerge", "--ask", "app-editors/vim"])
+        self.assertEqual(termicore.package_search_command("emerge", "vim"), ["emerge", "--search", "vim"])
+        self.assertEqual(termicore.package_sync_command("emerge"), ["emaint", "sync", "--auto"])
+
+    def test_openrc_service_manager_detection(self):
+        with mock.patch.object(termicore.Path, "exists", return_value=False), \
+             mock.patch.object(termicore, "have", side_effect=lambda command: command in {"systemctl", "rc-status", "rc-service", "rc-update"}):
+            self.assertEqual(termicore.service_manager(), "openrc")
+
+    def test_openrc_service_inventory_commands_are_read_only(self):
+        with mock.patch.object(termicore, "service_manager", return_value="openrc"), \
+             mock.patch.object(termicore, "run_capture", side_effect=["sshd [ started ]", "sshd | default"]):
+            self.assertEqual(termicore.service_list(), ["sshd [ started ]"])
+            self.assertTrue(any("sshd | default" in line for line in termicore.all_service_units_lines()))
+
+    def test_openrc_timer_view_is_honest(self):
+        with mock.patch.object(termicore, "service_manager", return_value="openrc"):
+            lines = termicore.timer_lines()
+        self.assertTrue(any("does not provide systemd timer" in line for line in lines))
+
+    def test_openrc_health_counts_only_crashed_service_rows(self):
+        with mock.patch.object(termicore, "service_manager", return_value="openrc"), \
+             mock.patch.object(termicore, "run_capture", return_value="Runlevel: default\nCrashed services: none"), \
+             mock.patch.object(termicore, "firewall_health", return_value=("INFO", "not detected")):
+            checks = termicore.health_snapshot_data()
+        service_check = next(item for item in checks if item["name"] == "Crashed OpenRC services")
+        self.assertEqual(service_check["status"], "OK")
+
+    def test_systemd_service_manager_detection(self):
+        with mock.patch.object(termicore.Path, "exists", return_value=True), \
+             mock.patch.object(termicore, "have", side_effect=lambda command: command == "systemctl"):
+            self.assertEqual(termicore.service_manager(), "systemd")
 
     def test_installed_package_commands_are_read_only(self):
         with mock.patch.object(termicore, "have", return_value=True):
@@ -106,7 +188,7 @@ class TermiCoreV4Tests(unittest.TestCase):
             target = Path(tmp) / "report.json"
             target.write_text(json.dumps(termicore.report_data(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             data = json.loads(target.read_text(encoding="utf-8"))
-        self.assertEqual(data["application_version"], "4.0.0")
+        self.assertEqual(data["application_version"], "5.0.0")
         self.assertIn("health_checks", data)
         self.assertIn("performance_checks", data)
         self.assertTrue(any("not uploaded" in note for note in data["notes"]))

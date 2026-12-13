@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
 APP_NAME = "TermiCore"
-VERSION = "4.0.0"
+VERSION = "5.0.0"
 MIN_PYTHON = (3, 9)
 
 
@@ -137,12 +137,19 @@ def disk_summary(path: str = "/") -> str:
 
 
 def package_manager() -> tuple[Optional[str], Optional[str]]:
+    # Prefer Portage on Gentoo (and Gentoo derivatives) even if a
+    # compatibility package manager is also installed.
+    release = os_release()
+    distro_family = " ".join((release.get("ID", ""), release.get("ID_LIKE", ""))).lower().split()
+    if "gentoo" in distro_family and have("emerge"):
+        return "emerge", "emerge"
     choices = [
         ("pacman", "pacman"),
         ("apt-get", "apt"),
         ("dnf", "dnf"),
         ("zypper", "zypper"),
         ("apk", "apk"),
+        ("emerge", "emerge"),
     ]
     for executable, name in choices:
         if have(executable):
@@ -281,11 +288,25 @@ def network_lines(mode: str) -> list[str]:
 
 
 def service_list() -> list[str]:
-    if not have("systemctl"):
-        return ["systemctl is not available. This system may not use systemd."]
-    return run_capture([
-        "systemctl", "list-units", "--type=service", "--state=running", "--no-pager", "--plain"
-    ], timeout=20).splitlines()
+    manager = service_manager()
+    if manager == "systemd":
+        return run_capture([
+            "systemctl", "list-units", "--type=service", "--state=running", "--no-pager", "--plain"
+        ], timeout=20).splitlines()
+    if manager == "openrc":
+        return run_capture(["rc-status", "--servicelist"], timeout=20).splitlines()
+    return ["Neither an active systemd nor a usable OpenRC service manager was detected."]
+
+
+def service_manager() -> Optional[str]:
+    """Detect the active service manager rather than installed utilities only."""
+    if Path("/run/systemd/system").exists() and have("systemctl"):
+        return "systemd"
+    if all(have(command) for command in ("rc-status", "rc-service", "rc-update")):
+        return "openrc"
+    if have("systemctl"):
+        return "systemd"
+    return None
 
 
 def log_lines(kernel: bool = False) -> list[str]:
@@ -318,15 +339,26 @@ def security_lines() -> list[str]:
     else:
         lines.append("ss is not installed.")
     lines += ["", "SSH service status:"]
-    if have("systemctl"):
+    manager = service_manager()
+    if manager == "systemd":
         lines.extend(run_capture(["systemctl", "is-active", "ssh.service", "sshd.service"]).splitlines())
+    elif manager == "openrc":
+        for service in ("sshd", "ssh"):
+            if (Path("/etc/init.d") / service).exists():
+                lines.extend(run_capture(["rc-service", service, "status"]).splitlines())
+        if not any(Path("/etc/init.d").joinpath(service).exists() for service in ("sshd", "ssh")):
+            lines.append("No ssh / sshd OpenRC init script was found.")
     else:
-        lines.append("systemctl is not available.")
-    lines += ["", "Failed systemd services:"]
-    if have("systemctl"):
+        lines.append("No supported service manager was detected.")
+    manager = service_manager()
+    if manager == "systemd":
+        lines += ["", "Failed systemd services:"]
         lines.extend(run_capture(["systemctl", "--failed", "--no-pager", "--plain"], timeout=15).splitlines())
+    elif manager == "openrc":
+        lines += ["", "Crashed OpenRC services:"]
+        lines.extend(run_capture(["rc-status", "--crashed"], timeout=15).splitlines())
     else:
-        lines.append("systemctl is not available.")
+        lines += ["", "Service failure summary:", "No supported service manager was detected."]
     lines += ["", "Note: this is a quick local overview, not a full security audit or vulnerability scan."]
     return lines
 
@@ -548,6 +580,8 @@ def installed_packages_lines(query: str = "", limit: int = 250) -> list[str]:
     manager, _ = package_manager()
     if not manager:
         return ["No supported package manager was detected."]
+    if manager == "emerge":
+        return gentoo_installed_packages_lines(query=query, limit=limit)
     command = installed_packages_command(manager)
     if command is None:
         return [f"Installed package listing is unavailable for {manager} on this system."]
@@ -568,17 +602,63 @@ def installed_packages_lines(query: str = "", limit: int = 250) -> list[str]:
             "", f"Showing {len(shown)} of {count} matching package(s).", "Inventory is read-only; no packages were changed."]
 
 
+def gentoo_installed_packages_lines(
+    query: str = "", limit: int = 250, database: Path = Path("/var/db/pkg")
+) -> list[str]:
+    """Read Gentoo's installed package database without optional tools."""
+    needle = query.casefold().strip()
+    try:
+        if not database.is_dir():
+            return [
+                "Gentoo Portage VDB was not found at /var/db/pkg.",
+                "This view requires Gentoo Linux with Portage installed.",
+            ]
+        entries: list[str] = []
+        for category in sorted(database.iterdir(), key=lambda item: item.name.casefold()):
+            if not category.is_dir() or category.name.startswith("."):
+                continue
+            for package in sorted(category.iterdir(), key=lambda item: item.name.casefold()):
+                if package.is_dir():
+                    entry = f"{category.name}/{package.name}"
+                    if not needle or needle in entry.casefold():
+                        entries.append(entry)
+    except OSError as exc:
+        return [f"Could not read the Portage VDB: {exc}"]
+
+    cap = max(1, min(limit, 2000))
+    shown = entries[:cap]
+    title = f"Installed packages (Portage) — {len(entries)} match(es)"
+    if needle:
+        title += f" for {query!r}"
+    return [
+        title, "=" * min(len(title), 72), "", *shown, "",
+        f"Showing {len(shown)} of {len(entries)} matching package(s).",
+        "Inventory is read-only; Portage's VDB was not modified.",
+    ]
+
+
 def all_service_units_lines() -> list[str]:
-    if not have("systemctl"):
-        return ["systemctl is not available. This system may not use systemd."]
-    return ["ALL SERVICE UNITS", "=================", *run_capture(
-        ["systemctl", "list-unit-files", "--type=service", "--no-pager"], timeout=25
-    ).splitlines()]
+    manager = service_manager()
+    if manager == "systemd":
+        return ["ALL SERVICE UNITS", "=================", *run_capture(
+            ["systemctl", "list-unit-files", "--type=service", "--no-pager"], timeout=25
+        ).splitlines()]
+    if manager == "openrc":
+        return ["OPENRC SERVICES AND RUNLEVELS", "=============================", *run_capture(
+            ["rc-update", "show", "-v"], timeout=25
+        ).splitlines()]
+    return ["No supported service manager was detected."]
 
 
 def timer_lines() -> list[str]:
-    if not have("systemctl"):
-        return ["systemctl is not available. This system may not use systemd."]
+    manager = service_manager()
+    if manager == "openrc":
+        return [
+            "OpenRC does not provide systemd timer units.",
+            "Scheduled jobs are commonly managed by cron or another scheduler.",
+        ]
+    if manager != "systemd":
+        return ["systemd is not available on this system."]
     return ["SYSTEMD TIMERS", "==============", *run_capture(
         ["systemctl", "list-timers", "--all", "--no-pager", "--plain"], timeout=25
     ).splitlines()]
@@ -675,7 +755,8 @@ def health_snapshot_data() -> list[dict[str, str]]:
         battery_status = "INFO"
     checks.append({"name": "Battery", "status": battery_status, "detail": battery})
 
-    if have("systemctl"):
+    manager = service_manager()
+    if manager == "systemd":
         failed = run_capture(["systemctl", "--failed", "--no-legend", "--plain"], timeout=15)
         if any(marker in failed for marker in ("System has not been booted", "Failed to connect to bus", "not been booted with systemd")):
             checks.append({"name": "Service manager", "status": "INFO", "detail": "systemd is installed but its manager is not reachable"})
@@ -684,8 +765,14 @@ def health_snapshot_data() -> list[dict[str, str]]:
             count = len(failed_rows)
             checks.append({"name": "Failed systemd units", "status": "WARN" if count else "OK",
                            "detail": f"{count} failed unit(s)"})
+    elif manager == "openrc":
+        crashed = run_capture(["rc-status", "--crashed"], timeout=15)
+        failed_rows = [line for line in crashed.splitlines() if re.search(r"\[\s*crashed\s*\]", line, re.IGNORECASE)]
+        count = len(failed_rows)
+        checks.append({"name": "Crashed OpenRC services", "status": "WARN" if count else "OK",
+                       "detail": f"{count} crashed service line(s)"})
     else:
-        checks.append({"name": "Service manager", "status": "INFO", "detail": "systemd is not available"})
+        checks.append({"name": "Service manager", "status": "INFO", "detail": "systemd and OpenRC were not detected"})
 
     firewall_status, firewall_detail = firewall_health()
     checks.append({"name": "Firewall", "status": firewall_status, "detail": firewall_detail})
@@ -814,6 +901,8 @@ def package_update_check_command(manager: str) -> Optional[list[str]]:
         "dnf": ["dnf", "check-update"],
         "zypper": ["zypper", "list-updates"],
         "apk": ["apk", "version", "-l", "<"],
+        # Preview only: does not sync repositories or merge any package.
+        "emerge": ["emerge", "--pretend", "--update", "--deep", "--newuse", "@world"],
     }
     if manager == "pacman" and not have("checkupdates"):
         return None
@@ -827,6 +916,7 @@ def package_upgrade_command(manager: str) -> Optional[list[str]]:
         "dnf": ["dnf", "upgrade"],
         "zypper": ["zypper", "update"],
         "apk": ["apk", "upgrade"],
+        "emerge": ["emerge", "--ask", "--update", "--deep", "--newuse", "@world"],
     }
     return commands.get(manager)
 
@@ -842,8 +932,24 @@ def update_check_lines() -> list[str]:
             "On Arch Linux, install pacman-contrib to provide checkupdates.",
             "No package database was changed and no upgrade was started.",
         ]
-    output = run_capture(command, timeout=40)
-    return [f"Package manager: {manager}", f"Command: {' '.join(command)}", "", *output.splitlines(), "", "This check does not install or upgrade packages."]
+    output = run_capture(command, timeout=180 if manager == "emerge" else 40)
+    lines = [f"Package manager: {manager}", f"Command: {' '.join(command)}", "", *output.splitlines(), ""]
+    if manager == "emerge":
+        lines += [
+            "Read-only Portage preview: no packages were merged and repositories were not synced.",
+            "Sync the Portage repository tree separately when fresh ebuild metadata is needed.",
+        ]
+    else:
+        lines.append("This check does not install or upgrade packages.")
+    return lines
+
+
+def package_sync_command(manager: str) -> Optional[list[str]]:
+    """Return an explicit repository sync command where supported."""
+    if manager == "emerge":
+        # emaint is Portage's dedicated repository-maintenance interface.
+        return ["emaint", "sync", "--auto"]
+    return None
 
 
 def report_data() -> dict[str, object]:
@@ -1197,42 +1303,62 @@ def do_network(stdscr) -> None:
 
 
 def do_services(stdscr) -> None:
-    if not have("systemctl"):
-        show_text(stdscr, "Services", ["systemctl is not available on this system."])
+    manager = service_manager()
+    if not manager:
+        show_text(stdscr, "Services", ["Neither systemd nor OpenRC was detected on this system."])
         return
-    options = ["Show running services", "Show all service units", "Show systemd timers", "Show service status", "Start a service", "Stop a service", "Restart a service", "Enable a service at boot", "Disable a service at boot"]
-    action = choose(stdscr, "Services", options)
+    if manager == "systemd":
+        options = ["Show running services", "Show all service units", "Show systemd timers", "Show service status", "Start a service", "Stop a service", "Restart a service", "Enable a service at boot", "Disable a service at boot"]
+    else:
+        options = ["Show service status", "Show available services and runlevels", "Show crashed services", "Inspect service", "Start a service", "Stop a service", "Restart a service", "Enable in default runlevel", "Disable from default runlevel"]
+    action = choose(stdscr, f"Services ({manager})", options)
     if action is None:
         return
-    if action == 0:
+    if manager == "systemd" and action == 0:
         show_text(stdscr, "Running services", service_list())
         return
     if action == 1:
         show_text(stdscr, "All service units", all_service_units_lines())
         return
-    if action == 2:
-        show_text(stdscr, "Systemd timers", timer_lines())
+    if action == 0 and manager == "openrc":
+        show_text(stdscr, "OpenRC service status", service_list())
         return
-    service = prompt(stdscr, "Enter service unit name (example: ssh.service):")
-    if not validate_name(service):
+    if action == 2:
+        if manager == "systemd":
+            show_text(stdscr, "Systemd timers", timer_lines())
+        else:
+            show_command(stdscr, "Crashed OpenRC services", ["rc-status", "--crashed"])
+        return
+    service = prompt(stdscr, "Enter service unit name (example: ssh.service):" if manager == "systemd" else "Enter OpenRC service name (example: sshd):")
+    valid = validate_name(service) if manager == "systemd" else bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}", service))
+    if not valid:
         show_text(stdscr, "Invalid service name", ["Use a valid unit name containing letters, digits, dot, underscore, @, colon, slash, plus, or hyphen."])
         return
     if action == 3:
-        show_command(stdscr, f"Status: {service}", ["systemctl", "status", service, "--no-pager"], timeout=15)
+        command = ["systemctl", "status", service, "--no-pager"] if manager == "systemd" else ["rc-service", service, "status"]
+        show_command(stdscr, f"Status: {service}", command, timeout=15)
         return
-    operations = {
-        4: ("start", "Start"),
-        5: ("stop", "Stop"),
-        6: ("restart", "Restart"),
-        7: ("enable", "Enable"),
-        8: ("disable", "Disable"),
-    }
-    operation, label = operations[action]
+    if manager == "systemd":
+        operations = {
+            4: (["systemctl", "start", service], "Start"),
+            5: (["systemctl", "stop", service], "Stop"),
+            6: (["systemctl", "restart", service], "Restart"),
+            7: (["systemctl", "enable", service], "Enable"),
+            8: (["systemctl", "disable", service], "Disable"),
+        }
+    else:
+        operations = {
+            4: (["rc-service", service, "start"], "Start"),
+            5: (["rc-service", service, "stop"], "Stop"),
+            6: (["rc-service", service, "restart"], "Restart"),
+            7: (["rc-update", "add", service, "default"], "Enable in default runlevel"),
+            8: (["rc-update", "del", service, "default"], "Disable from default runlevel"),
+        }
+    command, label = operations[action]
     if not confirm(stdscr, f"{label} {service}?"):
         return
     try:
-        command = privileged(["systemctl", operation, service])
-        run_interactive(stdscr, command, f"systemctl {operation} {service}")
+        run_interactive(stdscr, privileged(command), f"{manager}: {label.lower()} {service}")
     except RuntimeError as exc:
         show_text(stdscr, "Cannot perform action", [str(exc)])
 
@@ -1246,6 +1372,8 @@ def package_search_command(manager: str, query: str) -> list[str]:
         return ["dnf", "search", query]
     if manager == "zypper":
         return ["zypper", "search", query]
+    if manager == "emerge":
+        return ["emerge", "--search", query]
     return ["apk", "search", query]
 
 
@@ -1259,15 +1387,23 @@ def package_action_command(manager: str, operation: str, package: Optional[str] 
         return ["dnf", operation, package] if package else ["dnf", operation]
     if manager == "zypper":
         return ["zypper", "install" if operation == "install" else "remove", package]
+    if manager == "emerge":
+        if operation == "install":
+            return ["emerge", "--ask", package]
+        # --depclean is dependency-aware; raw --unmerge can remove
+        # dependencies required by other installed packages.
+        return ["emerge", "--depclean", "--ask", package]
     return ["apk", "add" if operation == "install" else "del", package]
 
 
 def do_packages(stdscr) -> None:
     manager, _ = package_manager()
     if not manager:
-        show_text(stdscr, "Packages", ["No supported package manager was detected.", "Supported: apt, pacman, dnf, zypper, apk."])
+        show_text(stdscr, "Packages", ["No supported package manager was detected.", "Supported: apt, pacman, dnf, zypper, apk, emerge (Gentoo Portage)."])
         return
     options = ["Search packages", "List installed packages", "Check for available updates (read-only)", "Upgrade installed packages", "Install a package", "Remove a package"]
+    if manager == "emerge":
+        options += ["Sync Portage repositories", "Preview unused dependencies (read-only)", "Clean unused dependencies"]
     action = choose(stdscr, f"Packages ({manager})", options)
     if action is None:
         return
@@ -1276,7 +1412,7 @@ def do_packages(stdscr) -> None:
         if not query or len(query) > 128 or any(ord(char) < 32 for char in query):
             show_text(stdscr, "Invalid search", ["Enter a search term of 1–128 characters without control characters."])
             return
-        show_command(stdscr, f"Package search: {query}", package_search_command(manager, query), timeout=30)
+        show_command(stdscr, f"Package search: {query}", package_search_command(manager, query), timeout=90 if manager == "emerge" else 30)
         return
     if action == 1:
         query = prompt(stdscr, "Optional filter (leave blank to list all):")
@@ -1288,13 +1424,34 @@ def do_packages(stdscr) -> None:
     if action == 2:
         show_text(stdscr, "Available package updates", update_check_lines())
         return
+    if manager == "emerge" and action == 6:
+        command = package_sync_command(manager)
+        if command and confirm(stdscr, "Sync Gentoo Portage repositories now? This contacts configured repository servers and updates local ebuild metadata."):
+            try:
+                run_interactive(stdscr, privileged(command), "Sync Portage repositories")
+            except RuntimeError as exc:
+                show_text(stdscr, "Cannot sync repositories", [str(exc)])
+        return
+    if manager == "emerge" and action == 7:
+        show_command(stdscr, "Portage unused-dependency preview", ["emerge", "--pretend", "--depclean"], timeout=180)
+        return
+    if manager == "emerge" and action == 8:
+        if confirm(stdscr, "Run Portage depclean? Carefully review the removal plan. It can remove packages no longer required by the selected package set."):
+            try:
+                run_interactive(stdscr, privileged(["emerge", "--ask", "--depclean"]), "Clean unused dependencies")
+            except RuntimeError as exc:
+                show_text(stdscr, "Cannot clean dependencies", [str(exc)])
+        return
     if action in (4, 5):
         package = prompt(stdscr, "Package name:")
         if not validate_name(package):
             show_text(stdscr, "Invalid package name", ["Enter a valid package name."])
             return
         label = "Install" if action == 4 else "Remove"
-        if not confirm(stdscr, f"{label} package {package} using {manager}?"):
+        warning = f"{label} package {package} using {manager}?"
+        if manager == "emerge" and action == 5:
+            warning = f"Ask Portage to dependency-check removal of {package}? Portage will show the plan before its final confirmation."
+        if not confirm(stdscr, warning):
             return
         operation = "install" if action == 4 else "remove"
         try:
@@ -1310,6 +1467,8 @@ def do_packages(stdscr) -> None:
     warning = f"{label} using {manager}? The package manager will show its own transaction summary and confirmation prompt."
     if manager == "pacman":
         warning += " Arch Linux requires a full system upgrade; TermiCore will not run a partial pacman database refresh."
+    elif manager == "emerge":
+        warning += " Portage repositories are not synced automatically; sync them separately first when needed. Review the complete rebuild and USE-flag plan."
     if not confirm(stdscr, warning):
         return
     try:
@@ -1345,6 +1504,13 @@ def do_maintenance(stdscr) -> None:
     if not manager:
         show_text(stdscr, "Cache cleanup", ["No supported package manager was detected."])
         return
+    if manager == "emerge":
+        show_text(stdscr, "Portage maintenance", [
+            "Gentoo uses Portage-specific cache and distfile tools.",
+            "TermiCore does not automatically delete distfiles or package archives.",
+            "Review eclean-dist / eclean-pkg and their preview options before removing cached files.",
+        ])
+        return
     commands = {
         "apt": ["apt-get", "clean"],
         "pacman": ["pacman", "-Sc"],
@@ -1368,7 +1534,7 @@ def doctor_lines() -> list[str]:
         ("Python version", platform.python_version() + (" (OK)" if sys.version_info >= MIN_PYTHON else " (TOO OLD)")),
         ("Terminal", "interactive" if sys.stdin.isatty() and sys.stdout.isatty() else "not interactive"),
         ("Package manager", f"{manager} ({executable})" if manager else "not detected"),
-        ("systemd", "available" if have("systemctl") else "not found"),
+        ("Service manager", service_manager() or "not found"),
         ("iproute2", "available" if have("ip") else "not found"),
         ("Socket tools", "available" if have("ss") else "not found"),
         ("Disk tools", "available" if have("lsblk") else "not found"),
@@ -1378,7 +1544,13 @@ def doctor_lines() -> list[str]:
         ("Memory telemetry", f"{memory_percent():.1f}% used"),
         ("Temperature", temperature_text()),
         ("Battery", battery_text()),
-        ("Installed-package inventory", "available" if installed_packages_command(package_manager()[0] or "") else "not available"),
+        (
+            "Installed-package inventory",
+            "available" if (
+                (package_manager()[0] == "emerge" and Path("/var/db/pkg").is_dir())
+                or installed_packages_command(package_manager()[0] or "")
+            ) else "not available",
+        ),
         ("HTML report", "available (standard library)"),
     ]
     return [f"{name:<19} {value}" for name, value in checks]
@@ -1394,7 +1566,7 @@ def main_menu(stdscr) -> None:
         "Process manager",
         "Storage and disks",
         "Network tools",
-        "Services and systemd timers",
+        "Services and init manager",
         "Packages and installed applications",
         "System logs",
         "Security overview",
@@ -1428,13 +1600,13 @@ def main_menu(stdscr) -> None:
             f"{APP_NAME} v{VERSION}",
             "A lightweight Linux terminal control center.",
             "",
-            "V4: performance insights, installed-package inventory, expanded systemd views, battery details and offline HTML reports.",
+            "V5: adds native Gentoo Portage detection, inventory, search, update preview and guarded package operations.",
             "",
             "Navigation: Arrow keys or J/K, Enter to select, Q to go back.",
             "Administrative actions require typing YES before running.",
             "Package managers keep their own transaction confirmation prompts.",
             "",
-            "Supported package managers: apt, pacman, dnf, zypper, apk.",
+            "Supported package managers: apt, pacman, dnf, zypper, apk, emerge (Gentoo Portage).",
             "Requires Python 3.9+ and a terminal with curses support.",
             "Reports remain local unless you share them yourself.",
             "",
