@@ -1,7 +1,9 @@
 import importlib.util
+import io
 import json
 import os
 import tempfile
+from contextlib import redirect_stdout
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -13,9 +15,40 @@ assert spec and spec.loader
 spec.loader.exec_module(termicore)
 
 
-class TermiCoreV62Tests(unittest.TestCase):
+class TermiCoreV63Tests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(termicore.VERSION, "6.2.0")
+        self.assertEqual(termicore.VERSION, "6.3.0")
+
+
+    def test_doctor_data_is_structured_read_only_and_summarized(self):
+        data = termicore.doctor_data()
+        self.assertEqual(data["application"], "TermiCore")
+        self.assertEqual(data["version"], "6.3.0")
+        self.assertTrue(data["read_only"])
+        self.assertIn(data["overall_status"], {"OK", "WARN", "FAIL"})
+        self.assertEqual(sum(data["summary"].values()), len(data["checks"]))
+        self.assertTrue(all({"name", "status", "detail"} <= set(item) for item in data["checks"]))
+
+    def test_doctor_json_cli_flag_is_registered(self):
+        with mock.patch.object(termicore.sys, "argv", ["termicore", "--doctor-json"]):
+            args = termicore.parse_args()
+        self.assertTrue(args.doctor_json)
+
+
+    def test_doctor_json_cli_emits_parseable_json(self):
+        output = io.StringIO()
+        with mock.patch.object(termicore.sys, "argv", ["termicore", "--doctor-json"]), \
+             redirect_stdout(output):
+            result = termicore.cli()
+        payload = json.loads(output.getvalue())
+        self.assertEqual(result, 0)
+        self.assertEqual(payload["version"], "6.3.0")
+        self.assertEqual(payload["application"], "TermiCore")
+
+    def test_doctor_lines_include_summary_and_read_only_notice(self):
+        lines = termicore.doctor_lines()
+        self.assertTrue(any(line.startswith("Overall status:") for line in lines))
+        self.assertTrue(any("No system settings were changed" in line for line in lines))
 
     def test_cpu_usage(self):
         self.assertAlmostEqual(termicore.cpu_usage((100, 80), (200, 130)), 50.0)
@@ -188,7 +221,7 @@ class TermiCoreV62Tests(unittest.TestCase):
             target = Path(tmp) / "report.json"
             target.write_text(json.dumps(termicore.report_data(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             data = json.loads(target.read_text(encoding="utf-8"))
-        self.assertEqual(data["application_version"], "6.2.0")
+        self.assertEqual(data["application_version"], "6.3.0")
         self.assertIn("health_checks", data)
         self.assertIn("performance_checks", data)
         self.assertTrue(any("not uploaded" in note for note in data["notes"]))

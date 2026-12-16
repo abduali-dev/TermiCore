@@ -1,5 +1,14 @@
 # Changelog
 
+## 6.3.0 — 2026-12-16 — END OF 6.x SERIES
+
+- Added `--doctor-json` for structured, machine-readable diagnostics suitable for scripts and support workflows.
+- Added per-check `OK`, `WARN`, `FAIL` and `INFO` states, an overall status and a compact summary count.
+- Kept the diagnostics read-only; JSON output includes platform and Python context without collecting shell history, credentials or personal files.
+- Hardened the user installer: validation and tests run before installation, the executable is staged separately, and replacement is atomic.
+- Updated version metadata, documentation and regression tests for the final 6.x release.
+
+
 ## 6.2.0 — 2026-12-16
 
 - Added a TLS endpoint check for one explicitly supplied hostname or IP address, with optional TCP port selection.

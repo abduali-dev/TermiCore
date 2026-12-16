@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
 APP_NAME = "TermiCore"
-VERSION = "6.2.0"
+VERSION = "6.3.0"
 MIN_PYTHON = (3, 9)
 
 
@@ -1874,33 +1874,76 @@ def do_maintenance(stdscr) -> None:
         show_text(stdscr, "Cannot perform action", [str(exc)])
 
 
-def doctor_lines() -> list[str]:
+def doctor_data() -> dict[str, object]:
+    """Return structured, read-only environment diagnostics for people and tools."""
     manager, executable = package_manager()
+    python_ok = sys.version_info >= MIN_PYTHON
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    service = service_manager()
+    inventory_available = bool(
+        (manager == "emerge" and Path("/var/db/pkg").is_dir())
+        or installed_packages_command(manager or "")
+    )
+
     checks = [
-        ("TermiCore", VERSION),
-        ("Python version", platform.python_version() + (" (OK)" if sys.version_info >= MIN_PYTHON else " (TOO OLD)")),
-        ("Terminal", "interactive" if sys.stdin.isatty() and sys.stdout.isatty() else "not interactive"),
-        ("Package manager", f"{manager} ({executable})" if manager else "not detected"),
-        ("Service manager", service_manager() or "not found"),
-        ("iproute2", "available" if have("ip") else "not found"),
-        ("Socket tools", "available" if have("ss") else "not found"),
-        ("Disk tools", "available" if have("lsblk") else "not found"),
-        ("Process tools", "available" if have("ps") else "not found"),
-        ("sudo", "available" if have("sudo") else "not found"),
-        ("CPU telemetry", "available" if cpu_counters() else "not exposed"),
-        ("Memory telemetry", f"{memory_percent():.1f}% used"),
-        ("Temperature", temperature_text()),
-        ("Battery", battery_text()),
-        (
-            "Installed-package inventory",
-            "available" if (
-                (package_manager()[0] == "emerge" and Path("/var/db/pkg").is_dir())
-                or installed_packages_command(package_manager()[0] or "")
-            ) else "not available",
-        ),
-        ("HTML report", "available (standard library)"),
+        {"name": "TermiCore", "status": "OK", "detail": VERSION},
+        {"name": "Python version", "status": "OK" if python_ok else "FAIL",
+         "detail": f"{platform.python_version()} (requires {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+)"},
+        {"name": "Terminal", "status": "OK" if interactive else "INFO",
+         "detail": "interactive" if interactive else "not interactive; TUI launch requires a terminal"},
+        {"name": "Package manager", "status": "OK" if manager else "INFO",
+         "detail": f"{manager} ({executable})" if manager else "not detected"},
+        {"name": "Service manager", "status": "OK" if service else "INFO",
+         "detail": service or "systemd / OpenRC not found"},
+        {"name": "iproute2", "status": "OK" if have("ip") else "INFO",
+         "detail": "available" if have("ip") else "not found"},
+        {"name": "Socket tools", "status": "OK" if have("ss") else "INFO",
+         "detail": "available" if have("ss") else "not found"},
+        {"name": "Disk tools", "status": "OK" if have("lsblk") else "INFO",
+         "detail": "available" if have("lsblk") else "not found"},
+        {"name": "Process tools", "status": "OK" if have("ps") else "INFO",
+         "detail": "available" if have("ps") else "not found"},
+        {"name": "sudo", "status": "OK" if have("sudo") else "INFO",
+         "detail": "available" if have("sudo") else "not found"},
+        {"name": "CPU telemetry", "status": "OK" if cpu_counters() else "INFO",
+         "detail": "available" if cpu_counters() else "not exposed"},
+        {"name": "Memory telemetry", "status": "OK",
+         "detail": f"{memory_percent():.1f}% used"},
+        {"name": "Temperature", "status": "OK" if temperature_text() != "Unavailable" else "INFO",
+         "detail": temperature_text()},
+        {"name": "Battery", "status": "OK" if battery_text() != "No battery detected" else "INFO",
+         "detail": battery_text()},
+        {"name": "Installed-package inventory", "status": "OK" if inventory_available else "INFO",
+         "detail": "available" if inventory_available else "not available"},
+        {"name": "HTML report", "status": "OK", "detail": "available (standard library)"},
     ]
-    return [f"{name:<19} {value}" for name, value in checks]
+    counts = {status: sum(1 for item in checks if item["status"] == status)
+              for status in ("OK", "WARN", "FAIL", "INFO")}
+    overall = "FAIL" if counts["FAIL"] else ("WARN" if counts["WARN"] else "OK")
+    return {
+        "application": APP_NAME,
+        "version": VERSION,
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "overall_status": overall,
+        "summary": counts,
+        "checks": checks,
+        "read_only": True,
+        "note": "Diagnostics are local observations, not a complete security audit.",
+    }
+
+
+def doctor_lines() -> list[str]:
+    data = doctor_data()
+    checks = data["checks"]
+    lines = [f"{item['name']:<25} {item['detail']} [{item['status']}]" for item in checks]
+    summary = data["summary"]
+    lines += ["", f"Overall status: {data['overall_status']}",
+              f"Checks: {summary['OK']} OK, {summary['WARN']} WARN, "
+              f"{summary['FAIL']} FAIL, {summary['INFO']} INFO",
+              "No system settings were changed."]
+    return lines
 
 
 def main_menu(stdscr) -> None:
@@ -1953,8 +1996,9 @@ def main_menu(stdscr) -> None:
             f"{APP_NAME} v{VERSION}",
             "A lightweight Linux terminal control center.",
             "",
-            "V6.2: adds a TLS certificate and hostname verification check for one chosen endpoint.",
-        "V6.1: adds a read-only local listening-port audit and includes it in support bundles.",
+            "V6.3: final 6.x release; adds structured --doctor-json diagnostics and a safer atomic installer.",
+            "V6.2: adds verified TLS certificate and hostname checks for one chosen endpoint.",
+            "V6.1: adds a read-only local listening-port audit and includes it in support bundles.",
             "",
             "Navigation: Arrow keys or J/K, Enter to select, Q to go back.",
             "Administrative actions require typing YES before running.",
@@ -2000,6 +2044,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="termicore", description="A lightweight Linux terminal control center.")
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
     parser.add_argument("--doctor", action="store_true", help="print environment diagnostics and exit")
+    parser.add_argument("--doctor-json", action="store_true", help="print structured machine-readable diagnostics as JSON and exit")
     parser.add_argument("--info", action="store_true", help="print a system overview and exit")
     parser.add_argument("--health", action="store_true", help="print a read-only system health snapshot and exit")
     parser.add_argument("--processes", action="store_true", help="print top processes by CPU and exit")
@@ -2023,6 +2068,10 @@ def cli() -> int:
     if sys.version_info < MIN_PYTHON:
         print(f"TermiCore requires Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]} or newer.", file=sys.stderr)
         return 2
+    if args.doctor_json:
+        data = doctor_data()
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 1 if data["overall_status"] == "FAIL" else 0
     if args.doctor:
         print("TermiCore diagnostics\n=====================")
         print("\n".join(doctor_lines()))
