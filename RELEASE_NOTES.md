@@ -1,33 +1,51 @@
-# TermiCore 7.0.0 — System Baselines and Drift Detection
+# TermiCore 7.1.0 FINAL — Project Frozen
 
-TermiCore 7.0.0 introduces local system baselines and drift comparison while preserving existing monitoring, diagnostics, package management and security features.
+TermiCore 7.1.0 is the final planned official release of the lightweight Linux Terminal Control Center. The upstream project is now frozen; no further official updates are planned.
 
-## What's new
-- Save a versioned JSON baseline of stable system facts and current diagnostic states.
-- Compare later system state against the saved baseline.
-- Detect changes to distribution, kernel, architecture, CPU, package manager and service manager.
-- Detect changes in health, performance and diagnostic check states.
-- Add `--save-baseline [PATH]` and `--compare-baseline PATH` CLI commands.
-- Add Save / Compare Baseline actions to the terminal interface.
-- Write baseline files atomically with owner-only permissions where supported.
+## Final release updates
 
-## Privacy
-Baseline snapshots omit hostname, username, home directory, IP/MAC addresses, logs, credentials, process command lines and personal files. Baselines stay local and are not uploaded. Review files before sharing.
+- Added `--about` to show the final release and frozen project status.
+- Added `--version-json` for scripting and release inventory.
+- Added release metadata to `--doctor-json`.
+- Updated the TUI About screen and documentation with the final maintenance policy.
+- Added regression tests for final release metadata and CLI output.
 
-## Compare exit codes
-- `0`: no recorded drift.
-- `1`: recorded system facts or check statuses changed.
-- `2`: baseline file could not be read or validated.
+## Included capabilities
+
+- System monitoring, health checks and performance advisor.
+- Hardware, process, storage and network diagnostics.
+- Local TCP/UDP listening-port audit.
+- Verified TLS certificate and hostname inspection.
+- SSH security baseline and privacy-redacted support bundles.
+- systemd and OpenRC service management.
+- APT, pacman, DNF, Zypper, APK and Gentoo Portage package support.
+- JSON/HTML reports and privacy-minimized baseline snapshots with drift comparison.
 
 ## Requirements
+
 - Linux
 - Python 3.9 or newer
-- Standard library only; no third-party Python packages
+- Python standard library only; no third-party Python dependencies
 
-## Testing
-- Automated unit tests: see the release build test result.
-- Python compilation and Bash syntax checks.
-- CLI baseline save / compare tests.
-- Atomic write and file-permission tests on POSIX.
+## Install
+
+```bash
+chmod +x install.sh
+./install.sh
+termicore
+```
+
+## Verify
+
+```bash
+sha256sum -c TermiCore-v7.1.0.sha256
+python3 -m py_compile termicore.py
+python3 -m unittest discover -s tests -v
+bash -n install.sh uninstall.sh
+```
+
+## Project status
+
+**FINAL / FROZEN.** No further official feature or maintenance releases are planned. Independent forks may continue separately, subject to applicable project permissions.
 
 Developed by Abduali.

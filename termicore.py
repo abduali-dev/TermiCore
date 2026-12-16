@@ -26,8 +26,38 @@ from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
 APP_NAME = "TermiCore"
-VERSION = "7.0.0"
+VERSION = "7.1.0"
+RELEASE_STATUS = "FINAL"
+PROJECT_STATUS = "FROZEN"
 MIN_PYTHON = (3, 9)
+
+
+def release_metadata() -> dict[str, object]:
+    """Return stable release metadata for humans and automation."""
+    return {
+        "application": APP_NAME,
+        "version": VERSION,
+        "release_status": RELEASE_STATUS,
+        "project_status": PROJECT_STATUS,
+        "updates_planned": False,
+        "minimum_python": f"{MIN_PYTHON[0]}.{MIN_PYTHON[1]}",
+        "dependencies": "Python standard library only",
+        "message": "No further official TermiCore releases are planned.",
+    }
+
+
+def about_lines() -> list[str]:
+    """Return the final release notice shown by --about and the TUI."""
+    return [
+        f"{APP_NAME} {VERSION} {RELEASE_STATUS}",
+        f"Project status: {PROJECT_STATUS}",
+        "No further official updates are planned.",
+        f"Minimum Python: {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+",
+        "Dependencies: Python standard library only.",
+        "The project remains usable as released; distributions and forks may maintain their own copies.",
+        "",
+        "GitHub: https://github.com/abduali-dev/TermiCore",
+    ]
 
 
 def have(command: str) -> bool:
@@ -1924,6 +1954,7 @@ def doctor_data() -> dict[str, object]:
     return {
         "application": APP_NAME,
         "version": VERSION,
+        "release": release_metadata(),
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "python": platform.python_version(),
         "platform": platform.platform(),
@@ -2222,9 +2253,11 @@ def main_menu(stdscr) -> None:
         lambda: do_compare_baseline(stdscr),
         lambda: show_text(stdscr, "Diagnostics", doctor_lines()),
         lambda: show_text(stdscr, "About / Help", [
-            f"{APP_NAME} v{VERSION}",
+            f"{APP_NAME} v{VERSION} {RELEASE_STATUS}",
             "A lightweight Linux terminal control center.",
+            "PROJECT STATUS: FROZEN — no further official updates are planned.",
             "",
+            "V7.1 FINAL: project freeze, machine-readable release metadata and final maintenance policy.",
             "V7.0: adds local system baselines and drift comparison for configuration and health status changes.",
             "V6.3: added structured --doctor-json diagnostics and a safer atomic installer.",
             "V6.2: added verified TLS certificate and hostname checks for one chosen endpoint.",
@@ -2272,7 +2305,9 @@ def _curses_entry(stdscr) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="termicore", description="A lightweight Linux terminal control center.")
-    parser.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
+    parser.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION} {RELEASE_STATUS}")
+    parser.add_argument("--version-json", action="store_true", help="print machine-readable release metadata as JSON and exit")
+    parser.add_argument("--about", action="store_true", help="print project information and final maintenance status")
     parser.add_argument("--doctor", action="store_true", help="print environment diagnostics and exit")
     parser.add_argument("--doctor-json", action="store_true", help="print structured machine-readable diagnostics as JSON and exit")
     parser.add_argument("--info", action="store_true", help="print a system overview and exit")
@@ -2300,6 +2335,12 @@ def cli() -> int:
     if sys.version_info < MIN_PYTHON:
         print(f"TermiCore requires Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]} or newer.", file=sys.stderr)
         return 2
+    if args.version_json:
+        print(json.dumps(release_metadata(), indent=2, ensure_ascii=False))
+        return 0
+    if args.about:
+        print("\n".join(about_lines()))
+        return 0
     if args.doctor_json:
         data = doctor_data()
         print(json.dumps(data, indent=2, ensure_ascii=False))

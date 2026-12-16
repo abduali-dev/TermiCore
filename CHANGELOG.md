@@ -1,5 +1,14 @@
 # Changelog
 
+## 7.1.0 — 2026-12-16 — FINAL PROJECT FREEZE
+
+- Declared TermiCore 7.1.0 as the final official release; no further official feature or maintenance releases are planned.
+- Added `--about` to display the final release and frozen-project status.
+- Added `--version-json` for machine-readable application version, release status, project status, minimum Python version and dependency metadata.
+- Included final release metadata in structured `--doctor-json` diagnostics.
+- Updated the TUI About screen, README, release notes and maintenance policy to clearly mark the project as frozen.
+- Added regression tests for release metadata and final-status CLI output.
+
 ## 7.0.0 — 2026-12-16 — System Baselines and Drift Detection
 
 - Added local system baseline snapshots with a versioned JSON schema.

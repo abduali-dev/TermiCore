@@ -15,15 +15,49 @@ assert spec and spec.loader
 spec.loader.exec_module(termicore)
 
 
-class TermiCoreV70Tests(unittest.TestCase):
+class TermiCoreFinalTests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(termicore.VERSION, "7.0.0")
+        self.assertEqual(termicore.VERSION, "7.1.0")
+
+    def test_final_release_metadata_declares_project_frozen(self):
+        metadata = termicore.release_metadata()
+        self.assertEqual(metadata["release_status"], "FINAL")
+        self.assertEqual(metadata["project_status"], "FROZEN")
+        self.assertIs(metadata["updates_planned"], False)
+        self.assertEqual(metadata["minimum_python"], "3.9")
+
+    def test_about_notice_states_final_freeze(self):
+        rendered = "\n".join(termicore.about_lines())
+        self.assertIn("7.1.0 FINAL", rendered)
+        self.assertIn("FROZEN", rendered)
+        self.assertIn("No further official updates are planned", rendered)
+
+    def test_version_json_cli_emits_final_metadata(self):
+        output = io.StringIO()
+        with mock.patch.object(termicore.sys, "argv", ["termicore", "--version-json"]), \
+             redirect_stdout(output):
+            result = termicore.cli()
+        payload = json.loads(output.getvalue())
+        self.assertEqual(result, 0)
+        self.assertEqual(payload["version"], "7.1.0")
+        self.assertEqual(payload["project_status"], "FROZEN")
+        self.assertFalse(payload["updates_planned"])
+
+    def test_about_cli_prints_final_notice(self):
+        output = io.StringIO()
+        with mock.patch.object(termicore.sys, "argv", ["termicore", "--about"]), \
+             redirect_stdout(output):
+            result = termicore.cli()
+        self.assertEqual(result, 0)
+        self.assertIn("TermiCore 7.1.0 FINAL", output.getvalue())
+        self.assertIn("FROZEN", output.getvalue())
 
 
     def test_doctor_data_is_structured_read_only_and_summarized(self):
         data = termicore.doctor_data()
         self.assertEqual(data["application"], "TermiCore")
-        self.assertEqual(data["version"], "7.0.0")
+        self.assertEqual(data["version"], "7.1.0")
+        self.assertEqual(data["release"]["project_status"], "FROZEN")
         self.assertTrue(data["read_only"])
         self.assertIn(data["overall_status"], {"OK", "WARN", "FAIL"})
         self.assertEqual(sum(data["summary"].values()), len(data["checks"]))
@@ -42,7 +76,7 @@ class TermiCoreV70Tests(unittest.TestCase):
             result = termicore.cli()
         payload = json.loads(output.getvalue())
         self.assertEqual(result, 0)
-        self.assertEqual(payload["version"], "7.0.0")
+        self.assertEqual(payload["version"], "7.1.0")
         self.assertEqual(payload["application"], "TermiCore")
 
     def test_doctor_lines_include_summary_and_read_only_notice(self):
@@ -221,7 +255,7 @@ class TermiCoreV70Tests(unittest.TestCase):
             target = Path(tmp) / "report.json"
             target.write_text(json.dumps(termicore.report_data(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             data = json.loads(target.read_text(encoding="utf-8"))
-        self.assertEqual(data["application_version"], "7.0.0")
+        self.assertEqual(data["application_version"], "7.1.0")
         self.assertIn("health_checks", data)
         self.assertIn("performance_checks", data)
         self.assertTrue(any("not uploaded" in note for note in data["notes"]))

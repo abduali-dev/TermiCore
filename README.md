@@ -1,8 +1,21 @@
 # TermiCore
 
-**TermiCore 7.0.0 — System Baselines and Drift Detection. A lightweight Linux terminal control center.**
+**TermiCore 7.1.0 FINAL — Project Frozen. A lightweight Linux terminal control center.**
 
 A keyboard-driven TUI for Linux monitoring, administration and diagnostics. Written for Python 3.9+ using the standard library only: no `pip install` and no third-party Python dependencies.
+
+## Final release status
+
+**TermiCore 7.1.0 is the final official release. The project is frozen, and no further official feature or maintenance updates are planned.** The application remains available for use as released. Community forks may continue independently; review the project's applicable legal and licensing terms before redistributing modified copies. Community forks are not official TermiCore releases.
+
+Use `termicore --about` to display the final status or `termicore --version-json` for machine-readable release metadata.
+
+## What's new in 7.1.0 FINAL
+
+- **Project freeze notice:** the final release and maintenance status are visible in the CLI, TUI About screen and structured diagnostics.
+- **Machine-readable version metadata:** added `--version-json` with version, release status, project status, minimum Python version and dependency information.
+- **Final project information:** added `--about` for a concise project and maintenance notice.
+- **Final verification:** expanded regression tests for version metadata, final status and CLI output.
 
 ## What's new in 7.0.0
 
@@ -115,6 +128,8 @@ Run with `termicore`. Uninstall the command (local reports are kept) with `./uni
 
 ```bash
 termicore --version
+termicore --version-json
+termicore --about
 termicore --doctor
 termicore --doctor-json
 termicore --save-baseline
@@ -223,3 +238,8 @@ python3 termicore.py --ssh-check
 Made for Linux users who prefer one practical control panel over a pile of separate commands.
 
 TermiCore 7.0 adds baseline and drift comparison. Comparing a baseline returns exit code `0` when no recorded drift is found, `1` when recorded changes are found, and `2` when the baseline cannot be read or validated.
+
+
+## Final maintenance policy
+
+TermiCore 7.1.0 FINAL is the last planned official release. The upstream project is frozen: no additional official versions, feature work or maintenance releases are planned. Users who need future changes can maintain a private fork or create a community fork under the applicable repository license. A frozen project may become less compatible or secure as Linux distributions, kernels and dependencies evolve; use it with that limitation in mind.
