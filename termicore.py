@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
 APP_NAME = "TermiCore"
-VERSION = "6.0.0"
+VERSION = "6.1.0"
 MIN_PYTHON = (3, 9)
 
 
@@ -856,6 +856,92 @@ def health_report_lines() -> list[str]:
     return lines
 
 
+def parse_listener_rows(output: str, limit: int = 250) -> list[dict[str, str]]:
+    """Parse `ss -H -lntup` output into bounded, display-safe listener records.
+
+    The `scope` field describes only the local bind address. A wildcard bind
+    does not prove that a socket is reachable from the public Internet.
+    """
+    rows: list[dict[str, str]] = []
+    cap = max(1, min(limit, 1000))
+    for raw_line in output.splitlines():
+        fields = raw_line.split(None, 6)
+        if len(fields) < 5:
+            continue
+        protocol, state, _recv_q, _send_q, local = fields[:5]
+        if protocol.lower() not in {"tcp", "tcp4", "tcp6", "udp", "udp4", "udp6"}:
+            continue
+        if ":" not in local:
+            continue
+        address, port = local.rsplit(":", 1)
+        address = address.strip()
+        normalized = address[1:-1] if address.startswith("[") and address.endswith("]") else address
+        normalized = normalized.split("%", 1)[0].lower()
+        if normalized in {"", "*", "0.0.0.0", "::", "0:0:0:0:0:0:0:0"}:
+            scope = "WILDCARD"
+        elif normalized == "::1" or normalized.startswith("127."):
+            scope = "LOOPBACK"
+        else:
+            scope = "INTERFACE"
+        rows.append({
+            "protocol": protocol.upper(),
+            "state": state.upper(),
+            "address": address,
+            "port": port,
+            "scope": scope,
+            "process": fields[6] if len(fields) > 6 else "process details unavailable",
+        })
+        if len(rows) >= cap:
+            break
+    return rows
+
+
+def port_audit_lines() -> list[str]:
+    """Summarize local TCP/UDP listener bind scopes without probing the network."""
+    lines = [
+        "LISTENING PORT AUDIT",
+        "====================",
+        "",
+        "This reads local TCP/UDP sockets only; it does not scan remote hosts.",
+    ]
+    if not have("ss"):
+        return [*lines, "", "The `ss` command is unavailable. Install iproute2 to inspect listening sockets."]
+    output = run_capture(["ss", "-H", "-lntup"], timeout=12)
+    if output.startswith(("Required command not found:", "Command timed out", "Could not run command:")):
+        return [*lines, "", output]
+    rows = parse_listener_rows(output)
+    if not rows:
+        if "[Exit code:" in output:
+            return [*lines, "", "Could not read listening sockets. Try `ss -lntup` manually.", output]
+        return [*lines, "", "No TCP/UDP listening sockets were reported."]
+
+    wildcard = sum(row["scope"] == "WILDCARD" for row in rows)
+    loopback = sum(row["scope"] == "LOOPBACK" for row in rows)
+    interface = sum(row["scope"] == "INTERFACE" for row in rows)
+    lines += [
+        "",
+        f"Listeners: {len(rows)} total | {wildcard} wildcard | {interface} interface-bound | {loopback} loopback",
+        "",
+        f"{'PROTO':<6} {'STATE':<9} {'LOCAL ENDPOINT':<34} {'BIND SCOPE':<11} PROCESS",
+        "------ --------- ---------------------------------- ----------- -------",
+    ]
+    for row in rows:
+        endpoint = f"{row['address']}:{row['port']}"
+        process = row["process"]
+        lines.append(
+            f"{row['protocol']:<6} {row['state']:<9} {endpoint[:34]:<34} "
+            f"{row['scope']:<11} {process[:72]}"
+        )
+    lines += [
+        "",
+        "WILDCARD means bound to all local interfaces, not automatically Internet-accessible.",
+        "Actual reachability depends on host firewall, router/NAT, network namespace and upstream policy.",
+        "Some process names/PIDs may be hidden when the current user lacks permission.",
+        "No sockets, firewall rules or network settings were changed.",
+    ]
+    return lines
+
+
 def network_diagnostics_lines() -> list[str]:
     lines = ["NETWORK DIAGNOSTICS", "=" * 19, "", "INTERFACES"]
     if have("ip"):
@@ -1062,6 +1148,7 @@ def export_support_bundle(destination: Optional[Path] = None) -> Path:
     health = "\n".join(redact_sensitive_text(line) for line in health_report_lines())
     diagnostics = "\n".join(redact_sensitive_text(line) for line in doctor_lines())
     network = "\n".join(redact_sensitive_text(line) for line in network_diagnostics_lines())
+    ports = "\n".join(redact_sensitive_text(line) for line in port_audit_lines())
     readme = (
         f"TermiCore {VERSION} support bundle\n"
         "Generated locally. No files were uploaded.\n\n"
@@ -1077,6 +1164,7 @@ def export_support_bundle(destination: Optional[Path] = None) -> Path:
         archive.writestr("health.txt", health + "\n")
         archive.writestr("diagnostics.txt", diagnostics + "\n")
         archive.writestr("network-summary.txt", network + "\n")
+        archive.writestr("listening-ports.txt", ports + "\n")
     try:
         destination.chmod(0o600)
     except OSError:
@@ -1698,6 +1786,7 @@ def main_menu(stdscr) -> None:
         "Process manager",
         "Storage and disks",
         "Network tools",
+        "Listening port audit",
         "Services and init manager",
         "Packages and installed applications",
         "System logs",
@@ -1721,6 +1810,7 @@ def main_menu(stdscr) -> None:
         lambda: do_processes(stdscr),
         lambda: do_storage(stdscr),
         lambda: do_network(stdscr),
+        lambda: show_text(stdscr, "Listening port audit", port_audit_lines()),
         lambda: do_services(stdscr),
         lambda: do_packages(stdscr),
         lambda: do_logs(stdscr),
@@ -1736,7 +1826,7 @@ def main_menu(stdscr) -> None:
             f"{APP_NAME} v{VERSION}",
             "A lightweight Linux terminal control center.",
             "",
-            "V6: adds a read-only OpenSSH baseline and privacy-redacted support ZIP export.",
+            "V6.1: adds a read-only local listening-port audit and includes it in support bundles.",
             "",
             "Navigation: Arrow keys or J/K, Enter to select, Q to go back.",
             "Administrative actions require typing YES before running.",
@@ -1786,6 +1876,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--health", action="store_true", help="print a read-only system health snapshot and exit")
     parser.add_argument("--processes", action="store_true", help="print top processes by CPU and exit")
     parser.add_argument("--network-info", action="store_true", help="print network diagnostics and exit")
+    parser.add_argument("--ports", action="store_true", help="audit local TCP/UDP listener bind scopes without scanning remote hosts")
     parser.add_argument("--performance", action="store_true", help="print read-only performance observations and exit")
     parser.add_argument("--installed-packages", nargs="?", const="", metavar="QUERY", help="list installed packages; optionally filter by QUERY")
     parser.add_argument("--check-updates", action="store_true", help="check available package updates without installing them")
@@ -1821,6 +1912,10 @@ def cli() -> int:
     if args.network_info:
         print("TermiCore — Network diagnostics\n================================")
         print("\n".join(network_diagnostics_lines()))
+        return 0
+    if args.ports:
+        print("TermiCore — Listening port audit\n================================")
+        print("\n".join(port_audit_lines()))
         return 0
     if args.performance:
         print("TermiCore — Performance snapshot\n==================================")

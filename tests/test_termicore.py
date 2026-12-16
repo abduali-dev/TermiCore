@@ -13,9 +13,9 @@ assert spec and spec.loader
 spec.loader.exec_module(termicore)
 
 
-class TermiCoreV6Tests(unittest.TestCase):
+class TermiCoreV61Tests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(termicore.VERSION, "6.0.0")
+        self.assertEqual(termicore.VERSION, "6.1.0")
 
     def test_cpu_usage(self):
         self.assertAlmostEqual(termicore.cpu_usage((100, 80), (200, 130)), 50.0)
@@ -188,7 +188,7 @@ class TermiCoreV6Tests(unittest.TestCase):
             target = Path(tmp) / "report.json"
             target.write_text(json.dumps(termicore.report_data(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             data = json.loads(target.read_text(encoding="utf-8"))
-        self.assertEqual(data["application_version"], "6.0.0")
+        self.assertEqual(data["application_version"], "6.1.0")
         self.assertIn("health_checks", data)
         self.assertIn("performance_checks", data)
         self.assertTrue(any("not uploaded" in note for note in data["notes"]))
@@ -273,6 +273,74 @@ class TermiCoreV6Tests(unittest.TestCase):
             self.assertNotIn("person@example.test", combined)
             self.assertIn("<IP_ADDRESS>", combined)
             self.assertIn("<EMAIL>", combined)
+
+
+    def test_ports_cli_flag_is_registered(self):
+        with mock.patch.object(termicore.sys, "argv", ["termicore", "--ports"]):
+            args = termicore.parse_args()
+        self.assertTrue(args.ports)
+
+    def test_listener_parser_classifies_ipv4_bind_scopes(self):
+        sample = (
+            'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=100,fd=3))\n'
+            'tcp LISTEN 0 128 127.0.0.1:631 0.0.0.0:* users:(("cupsd",pid=200,fd=5))\n'
+            'udp UNCONN 0 0 192.0.2.10:5353 0.0.0.0:*\n'
+        )
+        rows = termicore.parse_listener_rows(sample)
+        self.assertEqual([row["scope"] for row in rows], ["WILDCARD", "LOOPBACK", "INTERFACE"])
+        self.assertEqual(rows[0]["port"], "22")
+        self.assertIn("sshd", rows[0]["process"])
+
+    def test_listener_parser_handles_ipv6_and_skips_malformed_rows(self):
+        sample = (
+            'tcp LISTEN 0 128 [::]:443 [::]:* users:(("https",pid=5,fd=3))\n'
+            'tcp LISTEN 0 128 [::1]:631 [::]:*\n'
+            'not-a-socket\n'
+        )
+        rows = termicore.parse_listener_rows(sample)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["scope"], "WILDCARD")
+        self.assertEqual(rows[1]["scope"], "LOOPBACK")
+        self.assertEqual(rows[0]["port"], "443")
+
+    def test_listener_parser_caps_results(self):
+        sample = "".join(
+            f"tcp LISTEN 0 10 127.0.0.1:{port} 0.0.0.0:*\n" for port in range(1000, 1020)
+        )
+        self.assertEqual(len(termicore.parse_listener_rows(sample, limit=4)), 4)
+
+    def test_port_audit_explains_wildcard_is_not_public_reachability(self):
+        output = 'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=100,fd=3))'
+        with mock.patch.object(termicore, "have", return_value=True), \
+             mock.patch.object(termicore, "run_capture", return_value=output):
+            lines = termicore.port_audit_lines()
+        self.assertTrue(any("WILDCARD" in line for line in lines))
+        self.assertTrue(any("not automatically Internet-accessible" in line for line in lines))
+        self.assertTrue(any("No sockets" in line for line in lines))
+
+    def test_port_audit_handles_missing_ss(self):
+        with mock.patch.object(termicore, "have", return_value=False):
+            lines = termicore.port_audit_lines()
+        self.assertTrue(any("iproute2" in line for line in lines))
+
+    def test_support_bundle_contains_redacted_listening_port_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "support.zip"
+            with mock.patch.object(termicore, "report_data", return_value={"application_version": "6.1.0"}), \
+                 mock.patch.object(termicore, "dashboard_lines", return_value=["Host demo-host"]), \
+                 mock.patch.object(termicore, "health_report_lines", return_value=["Health OK"]), \
+                 mock.patch.object(termicore, "doctor_lines", return_value=["Doctor OK"]), \
+                 mock.patch.object(termicore, "network_diagnostics_lines", return_value=["DNS 192.0.2.7"]), \
+                 mock.patch.object(termicore, "port_audit_lines", return_value=["Listener 192.0.2.7:22"]), \
+                 mock.patch.object(termicore.socket, "gethostname", return_value="demo-host"), \
+                 mock.patch.dict(termicore.os.environ, {"USER": "demo-user"}):
+                saved = termicore.export_support_bundle(target)
+            import zipfile
+            with zipfile.ZipFile(saved) as archive:
+                self.assertIn("listening-ports.txt", archive.namelist())
+                content = archive.read("listening-ports.txt").decode("utf-8")
+            self.assertNotIn("192.0.2.7", content)
+            self.assertIn("<IP_ADDRESS>", content)
 
     def test_redactor_hides_home_mac_and_username(self):
         with mock.patch.object(termicore.Path, "home", return_value=Path("/home/demo-user")), \

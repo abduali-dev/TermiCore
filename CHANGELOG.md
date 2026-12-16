@@ -1,5 +1,13 @@
 # Changelog
 
+## 6.1.0 — 2026-12-16
+
+- Added a read-only local TCP/UDP listening-port audit using `ss -H -lntup`.
+- Classified local bind addresses as wildcard, loopback or interface-bound, including IPv4 and IPv6 endpoints.
+- Documented that wildcard binds are not proof of public reachability; firewall, router/NAT and upstream policy still determine access.
+- Added the port audit to the TUI, `--ports` CLI command and privacy-redacted support bundles.
+- Added parser, classification, bounds, missing-tool and support-bundle redaction tests.
+
 ## 6.0.0 — 2026-12-13
 
 - Added a read-only OpenSSH server baseline using effective `sshd -T` settings, checking root login, password authentication and unusually high `MaxAuthTries` values.

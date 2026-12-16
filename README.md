@@ -1,8 +1,15 @@
 # TermiCore
 
-**TermiCore 6.0.0 — a lightweight Linux terminal control center.**
+**TermiCore 6.1.0 — a lightweight Linux terminal control center.**
 
 A keyboard-driven TUI for Linux monitoring, administration and diagnostics. Written for Python 3.9+ using the standard library only: no `pip install` and no third-party Python dependencies.
+
+## What's new in 6.1.0
+
+- **Listening port audit:** inspect local TCP/UDP listening sockets with bind-scope classification (wildcard, loopback or interface-bound). This is local inspection only, not a remote port scan.
+- **Safer interpretation:** clearly explains that wildcard binds are not proof of public Internet reachability; firewall, router/NAT and network policy still apply.
+- **Support bundle update:** adds a redacted listening-port summary to the local privacy support ZIP.
+- **New CLI option:** `--ports`.
 
 ## What's new in 6.0.0
 
@@ -38,13 +45,13 @@ A keyboard-driven TUI for Linux monitoring, administration and diagnostics. Writ
 - Process manager: CPU/memory sorting, search, inspection, confirmed `SIGTERM` and explicitly confirmed `SIGKILL`.
 - Live monitor: CPU and memory meters, load average, network throughput, temperature, battery status and uptime.
 - Storage: block devices, filesystems, mount points and disk usage.
-- Network: interfaces, routes, listening sockets, ping, DNS lookup and read-only diagnostics.
+- Network: interfaces, routes, listening sockets, local listener bind-scope audit, ping, DNS lookup and read-only diagnostics.
 - Services: systemd units and timers or OpenRC services and runlevels; status, start, stop, restart and boot enablement.
 - Packages: search, installed-package inventory, update check, install, remove and upgrade.
 - Logs: recent journal entries and kernel warnings/errors.
 - Security overview: firewall tools, listening sockets, SSH status and effective OpenSSH authentication baseline, plus failed systemd / crashed OpenRC services.
 - Maintenance: package-cache cleanup.
-- Local JSON and self-contained HTML system reports, plus privacy-redacted support ZIP bundles.
+- Local JSON and self-contained HTML system reports, plus privacy-redacted support ZIP bundles containing a listening-port summary.
 
 ### Supported package managers
 
@@ -99,6 +106,7 @@ termicore --health
 termicore --performance
 termicore --processes
 termicore --network-info
+termicore --ports
 termicore --installed-packages
 termicore --installed-packages python
 termicore --check-updates
@@ -164,6 +172,7 @@ python3 termicore.py --health
 python3 termicore.py --performance
 python3 termicore.py --processes
 python3 termicore.py --network-info
+python3 termicore.py --ports
 python3 termicore.py --security
 python3 termicore.py --ssh-check
 ```
