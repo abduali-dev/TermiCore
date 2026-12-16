@@ -1,5 +1,14 @@
 # Changelog
 
+## 6.2.0 — 2026-12-16
+
+- Added a TLS endpoint check for one explicitly supplied hostname or IP address, with optional TCP port selection.
+- Verifies certificate trust and hostname using Python's system CA store and standard TLS hostname validation; no insecure verification mode is used.
+- Displays negotiated TLS version, cipher, certificate subject / issuer, SAN entries and expiry status.
+- Added `--tls-check HOST` and `--tls-port PORT` CLI options and a matching Network TUI action.
+- Handles invalid hostnames, DNS failures, timeouts, certificate errors and TLS negotiation failures without changing system configuration.
+- Added automated tests for target validation, port bounds, certificate errors, DNS errors and successful verified handshakes.
+
 ## 6.1.0 — 2026-12-16
 
 - Added a read-only local TCP/UDP listening-port audit using `ss -H -lntup`.

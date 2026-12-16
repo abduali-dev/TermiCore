@@ -13,7 +13,7 @@ python3 -m py_compile "${SOURCE_DIR}/termicore.py"
 python3 -m unittest discover -s "${SOURCE_DIR}/tests" -v
 mkdir -p "${TARGET_DIR}"
 install -m 755 "${SOURCE_DIR}/termicore.py" "${TARGET}"
-echo "TermiCore 6.1.0 installed: ${TARGET}"
+echo "TermiCore 6.2.0 installed: ${TARGET}"
 case ":${PATH}:" in
   *":${TARGET_DIR}:"*) echo "Run it with: termicore" ;;
   *)

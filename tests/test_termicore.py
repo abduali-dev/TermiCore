@@ -13,9 +13,9 @@ assert spec and spec.loader
 spec.loader.exec_module(termicore)
 
 
-class TermiCoreV61Tests(unittest.TestCase):
+class TermiCoreV62Tests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(termicore.VERSION, "6.1.0")
+        self.assertEqual(termicore.VERSION, "6.2.0")
 
     def test_cpu_usage(self):
         self.assertAlmostEqual(termicore.cpu_usage((100, 80), (200, 130)), 50.0)
@@ -188,7 +188,7 @@ class TermiCoreV61Tests(unittest.TestCase):
             target = Path(tmp) / "report.json"
             target.write_text(json.dumps(termicore.report_data(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             data = json.loads(target.read_text(encoding="utf-8"))
-        self.assertEqual(data["application_version"], "6.1.0")
+        self.assertEqual(data["application_version"], "6.2.0")
         self.assertIn("health_checks", data)
         self.assertIn("performance_checks", data)
         self.assertTrue(any("not uploaded" in note for note in data["notes"]))
@@ -326,7 +326,7 @@ class TermiCoreV61Tests(unittest.TestCase):
     def test_support_bundle_contains_redacted_listening_port_audit(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "support.zip"
-            with mock.patch.object(termicore, "report_data", return_value={"application_version": "6.1.0"}), \
+            with mock.patch.object(termicore, "report_data", return_value={"application_version": "6.2.0"}), \
                  mock.patch.object(termicore, "dashboard_lines", return_value=["Host demo-host"]), \
                  mock.patch.object(termicore, "health_report_lines", return_value=["Health OK"]), \
                  mock.patch.object(termicore, "doctor_lines", return_value=["Doctor OK"]), \
@@ -341,6 +341,86 @@ class TermiCoreV61Tests(unittest.TestCase):
                 content = archive.read("listening-ports.txt").decode("utf-8")
             self.assertNotIn("192.0.2.7", content)
             self.assertIn("<IP_ADDRESS>", content)
+
+    def test_tls_host_validation_accepts_dns_ipv4_and_ipv6(self):
+        self.assertEqual(termicore._normalize_tls_host("Example.COM"), ("example.com", None))
+        self.assertEqual(termicore._normalize_tls_host("192.0.2.10"), ("192.0.2.10", None))
+        self.assertEqual(termicore._normalize_tls_host("2001:db8::1"), ("2001:db8::1", None))
+
+    def test_tls_host_validation_rejects_invalid_input(self):
+        for value in ("", "bad host", "-bad.example", "a..b", "example.com\nss -lntup"):
+            with self.subTest(value=value):
+                host, error = termicore._normalize_tls_host(value)
+                self.assertIsNone(host)
+                self.assertTrue(error)
+
+    def test_tls_check_rejects_invalid_port_without_network_access(self):
+        with mock.patch.object(termicore.socket, "create_connection") as connect:
+            lines = termicore.tls_check_lines("example.com", 70000)
+        self.assertTrue(any("Invalid port" in line for line in lines))
+        connect.assert_not_called()
+
+    def test_tls_check_reports_certificate_verification_failure(self):
+        error = termicore.ssl.SSLCertVerificationError(1, "certificate verify failed")
+        error.verify_message = "hostname mismatch"
+        with mock.patch.object(termicore, "_normalize_tls_host", return_value=("example.com", None)), \
+             mock.patch.object(termicore.ssl, "create_default_context", side_effect=error):
+            lines = termicore.tls_check_lines("example.com")
+        self.assertTrue(any("certificate verification failed" in line for line in lines))
+        self.assertTrue(any("hostname mismatch" in line for line in lines))
+
+    def test_tls_check_rejects_out_of_range_timeout_without_network_access(self):
+        with mock.patch.object(termicore.socket, "create_connection") as connect:
+            lines = termicore.tls_check_lines("example.com", timeout=30)
+        self.assertTrue(any("Timeout must be between" in line for line in lines))
+        connect.assert_not_called()
+
+    def test_tls_check_accepts_idna_hostname(self):
+        host, error = termicore._normalize_tls_host("münich.example")
+        self.assertIsNone(error)
+        self.assertEqual(host, "xn--mnich-kva.example")
+
+    def test_tls_cli_options_are_registered(self):
+        with mock.patch.object(termicore.sys, "argv", ["termicore", "--tls-check", "example.com", "--tls-port", "8443"]):
+            args = termicore.parse_args()
+        self.assertEqual(args.tls_check, "example.com")
+        self.assertEqual(args.tls_port, 8443)
+
+    def test_tls_check_reports_dns_failure(self):
+        with mock.patch.object(termicore.socket, "create_connection", side_effect=termicore.socket.gaierror("not found")):
+            lines = termicore.tls_check_lines("missing.example")
+        self.assertTrue(any("DNS resolution failed" in line for line in lines))
+
+    def test_tls_check_reports_successful_verified_handshake(self):
+        class FakeTLS:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                return False
+            def getpeercert(self):
+                return {
+                    "subject": ((('commonName', 'example.com'),),),
+                    "issuer": ((('commonName', 'Test CA'),),),
+                    "subjectAltName": (("DNS", "example.com"),),
+                    "notAfter": "Dec 31 23:59:59 2035 GMT",
+                }
+            def cipher(self):
+                return ("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256)
+            def getpeername(self):
+                return ("192.0.2.10", 443)
+            def version(self):
+                return "TLSv1.3"
+        fake_tls = FakeTLS()
+        fake_context = mock.Mock()
+        fake_context.wrap_socket.return_value = fake_tls
+        with mock.patch.object(termicore.ssl, "create_default_context", return_value=fake_context), \
+             mock.patch.object(termicore.socket, "create_connection") as connect:
+            connect.return_value.__enter__.return_value = object()
+            lines = termicore.tls_check_lines("example.com")
+        self.assertTrue(any("handshake and certificate validation succeeded" in line for line in lines))
+        self.assertTrue(any("TLSv1.3" in line for line in lines))
+        self.assertTrue(any("Test CA" in line for line in lines))
+        fake_context.wrap_socket.assert_called_once()
 
     def test_redactor_hides_home_mac_and_username(self):
         with mock.patch.object(termicore.Path, "home", return_value=Path("/home/demo-user")), \

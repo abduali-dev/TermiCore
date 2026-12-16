@@ -1,8 +1,15 @@
 # TermiCore
 
-**TermiCore 6.1.0 — a lightweight Linux terminal control center.**
+**TermiCore 6.2.0 — a lightweight Linux terminal control center.**
 
 A keyboard-driven TUI for Linux monitoring, administration and diagnostics. Written for Python 3.9+ using the standard library only: no `pip install` and no third-party Python dependencies.
+
+## What's new in 6.2.0
+
+- **TLS endpoint check:** verify the certificate chain and hostname for one explicitly supplied DNS name or IP address using Python's system CA trust store.
+- **Certificate details:** display negotiated TLS version and cipher, certificate subject / issuer, subject alternative names and expiry status.
+- **Safe failure handling:** distinguish invalid targets, DNS failures, timeouts, certificate-verification failures and TLS negotiation errors. The check does not disable certificate verification, scan ports or change system settings.
+- **New CLI options:** `--tls-check HOST` and `--tls-port PORT` (default port 443); also available in the Network TUI.
 
 ## What's new in 6.1.0
 
@@ -45,7 +52,7 @@ A keyboard-driven TUI for Linux monitoring, administration and diagnostics. Writ
 - Process manager: CPU/memory sorting, search, inspection, confirmed `SIGTERM` and explicitly confirmed `SIGKILL`.
 - Live monitor: CPU and memory meters, load average, network throughput, temperature, battery status and uptime.
 - Storage: block devices, filesystems, mount points and disk usage.
-- Network: interfaces, routes, listening sockets, local listener bind-scope audit, ping, DNS lookup and read-only diagnostics.
+- Network: interfaces, routes, listening sockets, local listener bind-scope audit, ping, DNS lookup, verified TLS certificate checks and read-only diagnostics.
 - Services: systemd units and timers or OpenRC services and runlevels; status, start, stop, restart and boot enablement.
 - Packages: search, installed-package inventory, update check, install, remove and upgrade.
 - Logs: recent journal entries and kernel warnings/errors.
@@ -107,6 +114,8 @@ termicore --performance
 termicore --processes
 termicore --network-info
 termicore --ports
+termicore --tls-check example.com
+termicore --tls-check example.com --tls-port 8443
 termicore --installed-packages
 termicore --installed-packages python
 termicore --check-updates
@@ -173,6 +182,7 @@ python3 termicore.py --performance
 python3 termicore.py --processes
 python3 termicore.py --network-info
 python3 termicore.py --ports
+python3 termicore.py --tls-check example.com
 python3 termicore.py --security
 python3 termicore.py --ssh-check
 ```
@@ -187,6 +197,7 @@ python3 termicore.py --ssh-check
 - **Gentoo package removal:** TermiCore uses dependency-aware `emerge --depclean --ask`; review the Portage removal plan carefully before accepting it.
 - **OpenRC services:** timers are not exposed as systemd timer units on OpenRC. Service membership is shown by runlevel, and changes to the `default` runlevel require confirmation.
 - **SSH baseline:** the check uses effective settings from `sshd -T` when OpenSSH server is installed. It does not change `sshd_config`, validate every SSH policy, or replace a security audit.
+- **TLS endpoint checks:** one explicitly selected host and TCP port are contacted. Certificate chain and hostname verification remain enabled through Python's system trust store; no remote port scan is performed.
 - **Support bundles:** common identifiers are redacted on a best-effort basis. Inspect the ZIP before sharing; no automatic upload occurs.
 - **Temperature unavailable:** not every kernel/driver exposes a readable thermal sensor.
 - **Battery fields are missing:** support depends on the laptop firmware and Linux power-supply driver.

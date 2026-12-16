@@ -7,6 +7,7 @@ import argparse
 import curses
 import datetime as dt
 import html
+import ipaddress
 import json
 import os
 import platform
@@ -14,6 +15,7 @@ import re
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import textwrap
@@ -23,7 +25,7 @@ from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
 APP_NAME = "TermiCore"
-VERSION = "6.1.0"
+VERSION = "6.2.0"
 MIN_PYTHON = (3, 9)
 
 
@@ -896,6 +898,127 @@ def parse_listener_rows(output: str, limit: int = 250) -> list[dict[str, str]]:
     return rows
 
 
+def _normalize_tls_host(host: str) -> tuple[Optional[str], Optional[str]]:
+    """Return a safe ASCII hostname/IP for TLS and an error, if invalid."""
+    value = host.strip()
+    if value.startswith("[") and value.endswith("]"):
+        value = value[1:-1]
+    if not value or len(value) > 253 or any(ch in value for ch in "\r\n\x00"):
+        return None, "Enter one valid hostname or IP address."
+    try:
+        address = ipaddress.ip_address(value)
+        if getattr(address, "scope_id", None):
+            return None, "Scoped IPv6 addresses are not supported for certificate checks."
+        return str(address), None
+    except ValueError:
+        pass
+
+    try:
+        ascii_host = value.rstrip(".").encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return None, "Hostname could not be converted to IDNA ASCII."
+    if not ascii_host or len(ascii_host) > 253:
+        return None, "Enter a valid DNS hostname."
+    labels = ascii_host.split(".")
+    label_pattern = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+    if any(not label_pattern.fullmatch(label) for label in labels):
+        return None, "Enter a valid DNS hostname (letters, digits and hyphens)."
+    return ascii_host, None
+
+
+def _certificate_name(entries: object) -> str:
+    """Extract a certificate common name from ssl.getpeercert() tuples."""
+    if not isinstance(entries, (tuple, list)):
+        return "Unavailable"
+    for rdn in entries:
+        if not isinstance(rdn, (tuple, list)):
+            continue
+        for pair in rdn:
+            if isinstance(pair, (tuple, list)) and len(pair) == 2 and pair[0] == "commonName":
+                return str(pair[1])
+    return "Unavailable"
+
+
+def tls_check_lines(host: str, port: int = 443, timeout: float = 6.0) -> list[str]:
+    """Check one user-specified TLS endpoint with system CA and hostname verification."""
+    normalized_host, error = _normalize_tls_host(host)
+    if error or normalized_host is None:
+        return ["TLS CERTIFICATE CHECK", "=====================", "", f"Invalid target: {error or 'unknown error'}"]
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        return ["TLS CERTIFICATE CHECK", "=====================", "", "Invalid port. Choose a TCP port from 1 to 65535."]
+    if not isinstance(timeout, (int, float)) or not 1 <= timeout <= 20:
+        return ["TLS CERTIFICATE CHECK", "=====================", "", "Timeout must be between 1 and 20 seconds."]
+
+    lines = [
+        "TLS CERTIFICATE CHECK",
+        "=====================",
+        "",
+        f"Target: {normalized_host}:{port}",
+        "Mode: one TCP/TLS connection; no port scan or configuration changes",
+        "Certificate verification: system trust store + hostname verification",
+        "",
+    ]
+    try:
+        context = ssl.create_default_context()
+        with socket.create_connection((normalized_host, port), timeout=float(timeout)) as raw_socket:
+            with context.wrap_socket(raw_socket, server_hostname=normalized_host) as tls_socket:
+                certificate = tls_socket.getpeercert()
+                cipher = tls_socket.cipher()
+                peer = tls_socket.getpeername()
+                version = tls_socket.version() or "Unavailable"
+
+        subject = _certificate_name(certificate.get("subject", ()))
+        issuer = _certificate_name(certificate.get("issuer", ()))
+        sans = [value for kind, value in certificate.get("subjectAltName", ()) if kind in {"DNS", "IP Address"}]
+        not_after = certificate.get("notAfter")
+        if not_after:
+            expiry_epoch = ssl.cert_time_to_seconds(not_after)
+            expiry = dt.datetime.fromtimestamp(expiry_epoch, tz=dt.timezone.utc)
+            days_left = int((expiry - dt.datetime.now(dt.timezone.utc)).total_seconds() // 86400)
+            expiry_text = expiry.strftime("%Y-%m-%d %H:%M UTC")
+            if days_left < 0:
+                cert_status = "WARN"
+                expiry_detail = f"EXPIRED ({abs(days_left)} days ago)"
+            elif days_left <= 30:
+                cert_status = "WARN"
+                expiry_detail = f"expires in {days_left} days"
+            else:
+                cert_status = "OK"
+                expiry_detail = f"valid for {days_left} more days"
+        else:
+            cert_status = "INFO"
+            expiry_text = "Unavailable"
+            expiry_detail = "expiration date unavailable"
+
+        lines += [
+            f"Status: {cert_status} — TLS handshake and certificate validation succeeded",
+            f"Peer address: {peer[0]}:{peer[1]}",
+            f"TLS protocol: {version}",
+            f"Cipher: {cipher[0] if cipher else 'Unavailable'}",
+            f"Certificate subject: {subject}",
+            f"Certificate issuer: {issuer}",
+            f"Subject alternative names: {', '.join(sans[:12]) if sans else 'Not exposed'}",
+            f"Expires: {expiry_text} ({expiry_detail})",
+            "",
+            "A successful result means the certificate chain and requested hostname passed this system's TLS validation.",
+            "This checks only the specified endpoint and does not assess the entire host or application.",
+        ]
+        return lines
+    except ssl.SSLCertVerificationError as exc:
+        lines += ["Status: FAIL — certificate verification failed", f"Reason: {exc.verify_message or str(exc)}"]
+    except socket.gaierror as exc:
+        lines += ["Status: FAIL — DNS resolution failed", f"Reason: {exc}"]
+    except (socket.timeout, TimeoutError):
+        lines += ["Status: FAIL — connection timed out", f"Timeout: {timeout:g} seconds"]
+    except ssl.SSLError as exc:
+        lines += ["Status: FAIL — TLS negotiation failed", f"Reason: {exc}"]
+    except OSError as exc:
+        lines += ["Status: FAIL — connection failed", f"Reason: {exc}"]
+    except (KeyError, TypeError, ValueError) as exc:
+        lines += ["Status: INFO — connection completed but certificate details could not be parsed", f"Reason: {exc}"]
+    return lines
+
+
 def port_audit_lines() -> list[str]:
     """Summarize local TCP/UDP listener bind scopes without probing the network."""
     lines = [
@@ -1492,7 +1615,7 @@ def do_storage(stdscr) -> None:
 
 
 def do_network(stdscr) -> None:
-    options = ["Network diagnostics summary", "Interface addresses", "Routing table", "Listening ports and sockets", "Ping a host", "DNS lookup"]
+    options = ["Network diagnostics summary", "Interface addresses", "Routing table", "Listening ports and sockets", "Ping a host", "DNS lookup", "Check TLS certificate for a host"]
     action = choose(stdscr, "Network", options)
     if action == 0:
         show_text(stdscr, "Network diagnostics", network_diagnostics_lines())
@@ -1520,6 +1643,10 @@ def do_network(stdscr) -> None:
             show_text(stdscr, f"DNS lookup: {host}", [f"Resolved addresses ({len(records)}):", *records])
         except socket.gaierror as exc:
             show_text(stdscr, f"DNS lookup: {host}", [f"Resolution failed: {exc}"])
+    elif action == 6:
+        host = prompt(stdscr, "Hostname or IP for TLS check (default port 443):")
+        if host:
+            show_text(stdscr, f"TLS check: {host}", tls_check_lines(host))
 
 
 def do_services(stdscr) -> None:
@@ -1826,7 +1953,8 @@ def main_menu(stdscr) -> None:
             f"{APP_NAME} v{VERSION}",
             "A lightweight Linux terminal control center.",
             "",
-            "V6.1: adds a read-only local listening-port audit and includes it in support bundles.",
+            "V6.2: adds a TLS certificate and hostname verification check for one chosen endpoint.",
+        "V6.1: adds a read-only local listening-port audit and includes it in support bundles.",
             "",
             "Navigation: Arrow keys or J/K, Enter to select, Q to go back.",
             "Administrative actions require typing YES before running.",
@@ -1877,6 +2005,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--processes", action="store_true", help="print top processes by CPU and exit")
     parser.add_argument("--network-info", action="store_true", help="print network diagnostics and exit")
     parser.add_argument("--ports", action="store_true", help="audit local TCP/UDP listener bind scopes without scanning remote hosts")
+    parser.add_argument("--tls-check", metavar="HOST", help="verify the TLS certificate and hostname for one host")
+    parser.add_argument("--tls-port", type=int, default=443, metavar="PORT", help="TCP port for --tls-check (default: 443)")
     parser.add_argument("--performance", action="store_true", help="print read-only performance observations and exit")
     parser.add_argument("--installed-packages", nargs="?", const="", metavar="QUERY", help="list installed packages; optionally filter by QUERY")
     parser.add_argument("--check-updates", action="store_true", help="check available package updates without installing them")
@@ -1916,6 +2046,15 @@ def cli() -> int:
     if args.ports:
         print("TermiCore — Listening port audit\n================================")
         print("\n".join(port_audit_lines()))
+        return 0
+    if args.tls_check is not None:
+        print("TermiCore — TLS certificate check\n==================================")
+        lines = tls_check_lines(args.tls_check, args.tls_port)
+        print("\n".join(lines))
+        if any(line.startswith("Status: FAIL") for line in lines):
+            return 1
+        if any(line.startswith("Invalid target:") or line.startswith("Invalid port.") for line in lines):
+            return 2
         return 0
     if args.performance:
         print("TermiCore — Performance snapshot\n==================================")
