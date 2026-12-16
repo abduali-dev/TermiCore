@@ -1,5 +1,15 @@
 # Changelog
 
+## 7.0.0 — 2026-12-16 — System Baselines and Drift Detection
+
+- Added local system baseline snapshots with a versioned JSON schema.
+- Added baseline comparison for stable system facts and `OK` / `WARN` / `FAIL` / `INFO` health, performance and diagnostic states.
+- Added `--save-baseline [PATH]` and `--compare-baseline PATH` CLI commands plus matching TUI actions.
+- Baselines deliberately omit hostname, username, home directory, IP/MAC addresses, logs, credentials and personal files.
+- Baselines are written atomically with owner-only permissions where supported; comparisons are read-only.
+- Added validation for malformed, unrelated and unsupported baseline files, with meaningful CLI exit codes.
+- Updated documentation, help text and regression tests for the 7.0 release.
+
 ## 6.3.0 — 2026-12-16 — END OF 6.x SERIES
 
 - Added `--doctor-json` for structured, machine-readable diagnostics suitable for scripts and support workflows.

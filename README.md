@@ -1,16 +1,16 @@
 # TermiCore
 
-**TermiCore 6.3.0 — final release of the 6.x series. A lightweight Linux terminal control center.**
+**TermiCore 7.0.0 — System Baselines and Drift Detection. A lightweight Linux terminal control center.**
 
 A keyboard-driven TUI for Linux monitoring, administration and diagnostics. Written for Python 3.9+ using the standard library only: no `pip install` and no third-party Python dependencies.
 
-## What's new in 6.3.0 — END OF 6.x SERIES
+## What's new in 7.0.0
 
-- **Structured diagnostics:** `--doctor-json` prints machine-readable JSON containing per-check states, an overall status and summary counts.
-- **Clear diagnostic states:** checks use `OK`, `WARN`, `FAIL` or `INFO`; unavailable optional utilities do not automatically mean a system failure.
-- **Read-only operation:** structured diagnostics inspect the local environment and do not change services, packages, network settings or files.
-- **Safer installation:** the installer compiles the program and runs tests before staging the executable, then replaces the previous command atomically.
-- **Final 6.x release:** this release closes the TermiCore 6.x feature line; future major development can move to a new version series.
+- **System baseline snapshots:** save a small, versioned JSON baseline of stable system facts and diagnostic check states.
+- **Drift comparison:** compare a later system state against a saved baseline and identify changes to distribution, kernel, architecture, CPU, package/service manager, and `OK` / `WARN` / `FAIL` / `INFO` check states.
+- **Privacy-minimized baseline:** snapshots omit hostname, username, home directory, IP/MAC addresses, logs, credentials, process command lines and personal files.
+- **Safer baseline files:** writes are atomic and use owner-only permissions where supported; invalid or unsupported baseline files are rejected.
+- **CLI and TUI:** added `--save-baseline [PATH]` and `--compare-baseline PATH`, plus corresponding menu actions.
 
 ## What's new in 6.2.0
 
@@ -66,7 +66,7 @@ A keyboard-driven TUI for Linux monitoring, administration and diagnostics. Writ
 - Logs: recent journal entries and kernel warnings/errors.
 - Security overview: firewall tools, listening sockets, SSH status and effective OpenSSH authentication baseline, plus failed systemd / crashed OpenRC services.
 - Maintenance: package-cache cleanup.
-- Local JSON and self-contained HTML system reports, plus privacy-redacted support ZIP bundles containing a listening-port summary.
+- Local JSON and self-contained HTML system reports, privacy-redacted support ZIP bundles, and privacy-minimized system baselines with drift comparison.
 
 ### Supported package managers
 
@@ -117,6 +117,9 @@ Run with `termicore`. Uninstall the command (local reports are kept) with `./uni
 termicore --version
 termicore --doctor
 termicore --doctor-json
+termicore --save-baseline
+termicore --save-baseline ./baseline.json
+termicore --compare-baseline ./baseline.json
 termicore --info
 termicore --health
 termicore --performance
@@ -138,7 +141,7 @@ termicore --export-bundle
 termicore --export-bundle ./termicore-support.zip
 ```
 
-Reports and support bundles are saved by default to `~/.local/share/termicore/reports/`. JSON/HTML reports include local machine details. Support bundles redact common identifiers but redaction is best-effort; review them manually before sharing. TermiCore does not upload reports.
+Reports and support bundles are saved by default to `~/.local/share/termicore/reports/`. Baselines are saved by default to `~/.local/share/termicore/baselines/`. JSON/HTML reports include local machine details. Support bundles redact common identifiers but redaction is best-effort; review them manually before sharing. TermiCore does not upload reports.
 
 ## Controls
 
@@ -161,7 +164,7 @@ Reports and support bundles are saved by default to `~/.local/share/termicore/re
 - Process signalling blocks PID 1 and TermiCore's own PID. `SIGKILL` requires an additional explicit confirmation.
 - The app does not format disks, edit partitions, change bootloaders, delete personal files or change firewall rules.
 - Performance and health summaries are basic local observations, not a benchmark, complete security audit or vulnerability scanner.
-- JSON, HTML and support-bundle exports stay on the local machine unless the user chooses to share them. Support-bundle redaction is best-effort and must not be treated as a guarantee that all sensitive information has been removed.
+- JSON, HTML and support-bundle exports stay on the local machine unless the user chooses to share them. Support-bundle redaction is best-effort and must not be treated as a guarantee that all sensitive information has been removed. Baselines omit common direct identifiers by design, but should still be reviewed before sharing.
 
 **Important:** System upgrades and process termination can interrupt work or change system behavior. Review prompts carefully and keep backups of important data.
 
@@ -187,6 +190,8 @@ bash -n install.sh uninstall.sh
 python3 termicore.py --version
 python3 termicore.py --doctor
 python3 termicore.py --doctor-json
+python3 termicore.py --save-baseline ./baseline.json
+python3 termicore.py --compare-baseline ./baseline.json
 python3 termicore.py --health
 python3 termicore.py --performance
 python3 termicore.py --processes
@@ -216,3 +221,5 @@ python3 termicore.py --ssh-check
 ---
 
 Made for Linux users who prefer one practical control panel over a pile of separate commands.
+
+TermiCore 7.0 adds baseline and drift comparison. Comparing a baseline returns exit code `0` when no recorded drift is found, `1` when recorded changes are found, and `2` when the baseline cannot be read or validated.

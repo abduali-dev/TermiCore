@@ -15,15 +15,15 @@ assert spec and spec.loader
 spec.loader.exec_module(termicore)
 
 
-class TermiCoreV63Tests(unittest.TestCase):
+class TermiCoreV70Tests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(termicore.VERSION, "6.3.0")
+        self.assertEqual(termicore.VERSION, "7.0.0")
 
 
     def test_doctor_data_is_structured_read_only_and_summarized(self):
         data = termicore.doctor_data()
         self.assertEqual(data["application"], "TermiCore")
-        self.assertEqual(data["version"], "6.3.0")
+        self.assertEqual(data["version"], "7.0.0")
         self.assertTrue(data["read_only"])
         self.assertIn(data["overall_status"], {"OK", "WARN", "FAIL"})
         self.assertEqual(sum(data["summary"].values()), len(data["checks"]))
@@ -42,7 +42,7 @@ class TermiCoreV63Tests(unittest.TestCase):
             result = termicore.cli()
         payload = json.loads(output.getvalue())
         self.assertEqual(result, 0)
-        self.assertEqual(payload["version"], "6.3.0")
+        self.assertEqual(payload["version"], "7.0.0")
         self.assertEqual(payload["application"], "TermiCore")
 
     def test_doctor_lines_include_summary_and_read_only_notice(self):
@@ -221,7 +221,7 @@ class TermiCoreV63Tests(unittest.TestCase):
             target = Path(tmp) / "report.json"
             target.write_text(json.dumps(termicore.report_data(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             data = json.loads(target.read_text(encoding="utf-8"))
-        self.assertEqual(data["application_version"], "6.3.0")
+        self.assertEqual(data["application_version"], "7.0.0")
         self.assertIn("health_checks", data)
         self.assertIn("performance_checks", data)
         self.assertTrue(any("not uploaded" in note for note in data["notes"]))
@@ -454,6 +454,128 @@ class TermiCoreV63Tests(unittest.TestCase):
         self.assertTrue(any("TLSv1.3" in line for line in lines))
         self.assertTrue(any("Test CA" in line for line in lines))
         fake_context.wrap_socket.assert_called_once()
+
+    def test_baseline_data_is_minimized_and_has_check_groups(self):
+        data = termicore.baseline_data()
+        self.assertEqual(data["application"], "TermiCore")
+        self.assertEqual(data["schema_version"], 1)
+        self.assertTrue(data["read_only"])
+        self.assertTrue({"distribution", "kernel", "architecture", "package_manager"} <= set(data["system"]))
+        self.assertNotIn("hostname", data["system"])
+        self.assertEqual(set(data["checks"]), {"health", "performance", "diagnostics"})
+
+    def test_save_baseline_writes_valid_private_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "nested" / "baseline.json"
+            saved = termicore.save_baseline(target)
+            data = json.loads(saved.read_text(encoding="utf-8"))
+            self.assertEqual(data["application"], "TermiCore")
+            self.assertTrue(saved.exists())
+            if os.name == "posix":
+                self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+
+    def test_load_baseline_rejects_wrong_application(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "invalid.json"
+            target.write_text(json.dumps({"application": "Other", "schema_version": 1, "system": {}, "checks": {}}))
+            with self.assertRaisesRegex(ValueError, "not a TermiCore baseline"):
+                termicore.load_baseline(target)
+
+    def test_load_baseline_rejects_unsupported_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "old.json"
+            target.write_text(json.dumps({"application": "TermiCore", "schema_version": 99, "system": {}, "checks": {}}))
+            with self.assertRaisesRegex(ValueError, "Unsupported baseline schema"):
+                termicore.load_baseline(target)
+
+    def test_compare_baseline_detects_system_fact_changes(self):
+        before = {
+            "application": "TermiCore", "schema_version": 1, "generated_at": "before",
+            "system": {"kernel": "6.1", "distribution": "Example Linux"},
+            "checks": {"health": {}, "performance": {}, "diagnostics": {}},
+        }
+        after = {
+            "application": "TermiCore", "schema_version": 1, "generated_at": "after",
+            "system": {"kernel": "6.2", "distribution": "Example Linux"},
+            "checks": {"health": {}, "performance": {}, "diagnostics": {}},
+        }
+        result = termicore.compare_baseline_data(before, after)
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["system_change_count"], 1)
+        self.assertEqual(result["system_changes"][0]["field"], "kernel")
+
+    def test_compare_baseline_detects_health_status_changes(self):
+        before = {
+            "application": "TermiCore", "schema_version": 1, "generated_at": "before",
+            "system": {}, "checks": {"health": {"Firewall": "OK"}, "performance": {}, "diagnostics": {}},
+        }
+        after = {
+            "application": "TermiCore", "schema_version": 1, "generated_at": "after",
+            "system": {}, "checks": {"health": {"Firewall": "WARN"}, "performance": {}, "diagnostics": {}},
+        }
+        result = termicore.compare_baseline_data(before, after)
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["check_changes"][0]["before"], "OK")
+        self.assertEqual(result["check_changes"][0]["after"], "WARN")
+
+    def test_compare_baseline_reports_no_drift(self):
+        baseline = {
+            "application": "TermiCore", "schema_version": 1, "generated_at": "same",
+            "system": {"kernel": "6.1"},
+            "checks": {"health": {"Firewall": "OK"}, "performance": {}, "diagnostics": {}},
+        }
+        result = termicore.compare_baseline_data(baseline, baseline)
+        self.assertFalse(result["changed"])
+        self.assertTrue(any("No drift detected" in line for line in termicore.baseline_diff_lines(result)))
+
+    def test_baseline_cli_options_are_registered(self):
+        with mock.patch.object(termicore.sys, "argv", ["termicore", "--save-baseline"]):
+            args = termicore.parse_args()
+        self.assertEqual(args.save_baseline, "")
+        with mock.patch.object(termicore.sys, "argv", ["termicore", "--compare-baseline", "base.json"]):
+            args = termicore.parse_args()
+        self.assertEqual(args.compare_baseline, "base.json")
+
+    def test_save_baseline_cli_writes_requested_path(self):
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "baseline.json"
+            with mock.patch.object(termicore.sys, "argv", ["termicore", "--save-baseline", str(target)]), redirect_stdout(output):
+                result = termicore.cli()
+            self.assertEqual(result, 0)
+            self.assertTrue(target.exists())
+            self.assertIn("System baseline saved", output.getvalue())
+
+    def test_compare_baseline_cli_returns_one_when_drift_exists(self):
+        baseline = {
+            "application": "TermiCore", "schema_version": 1, "generated_at": "before",
+            "system": {"kernel": "different-kernel"},
+            "checks": {"health": {}, "performance": {}, "diagnostics": {}},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "baseline.json"
+            target.write_text(json.dumps(baseline), encoding="utf-8")
+            output = io.StringIO()
+            current = {
+                "application": "TermiCore", "schema_version": 1, "generated_at": "after",
+                "system": {"kernel": "current-kernel"},
+                "checks": {"health": {}, "performance": {}, "diagnostics": {}},
+            }
+            with mock.patch.object(termicore.sys, "argv", ["termicore", "--compare-baseline", str(target)]), \
+                 mock.patch.object(termicore, "baseline_data", return_value=current), redirect_stdout(output):
+                result = termicore.cli()
+            self.assertEqual(result, 1)
+            self.assertIn("kernel", output.getvalue())
+
+    def test_compare_baseline_cli_returns_two_for_invalid_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "bad.json"
+            target.write_text("not json", encoding="utf-8")
+            with mock.patch.object(termicore.sys, "argv", ["termicore", "--compare-baseline", str(target)]), \
+                 mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                result = termicore.cli()
+            self.assertEqual(result, 2)
+            self.assertIn("Baseline JSON is invalid", stderr.getvalue())
 
     def test_redactor_hides_home_mac_and_username(self):
         with mock.patch.object(termicore.Path, "home", return_value=Path("/home/demo-user")), \

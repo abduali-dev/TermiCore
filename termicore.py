@@ -20,12 +20,13 @@ import subprocess
 import sys
 import textwrap
 import time
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
 APP_NAME = "TermiCore"
-VERSION = "6.3.0"
+VERSION = "7.0.0"
 MIN_PYTHON = (3, 9)
 
 
@@ -1946,6 +1947,230 @@ def doctor_lines() -> list[str]:
     return lines
 
 
+
+BASELINE_SCHEMA_VERSION = 1
+BASELINE_SYSTEM_FIELDS = (
+    "distribution", "kernel", "architecture", "cpu", "logical_cpus",
+    "package_manager", "service_manager", "python",
+)
+
+
+def _baseline_status_map(items: object) -> dict[str, str]:
+    """Reduce check rows to stable name/status pairs for drift comparison."""
+    result: dict[str, str] = {}
+    if not isinstance(items, list):
+        return result
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        status = item.get("status")
+        if isinstance(name, str) and name and isinstance(status, str):
+            normalized = status.upper()
+            if normalized in {"OK", "WARN", "FAIL", "INFO"}:
+                result[name] = normalized
+    return result
+
+
+def baseline_data() -> dict[str, object]:
+    """Build a privacy-minimized local baseline for later drift comparison.
+
+    No hostname, username, home directory, IP/MAC address, process command line,
+    log content, credentials, or personal files are included.
+    """
+    release = os_release()
+    manager, _executable = package_manager()
+    system = {
+        "distribution": release.get("PRETTY_NAME", platform.system()),
+        "kernel": platform.release(),
+        "architecture": platform.machine(),
+        "cpu": cpu_model(),
+        "logical_cpus": os.cpu_count() or 0,
+        "package_manager": manager or "Not detected",
+        "service_manager": service_manager() or "Not detected",
+        "python": platform.python_version(),
+    }
+    diagnostics = doctor_data()
+    return {
+        "application": APP_NAME,
+        "schema_version": BASELINE_SCHEMA_VERSION,
+        "application_version": VERSION,
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "system": system,
+        "checks": {
+            "health": _baseline_status_map(health_snapshot_data()),
+            "performance": _baseline_status_map(performance_snapshot_data()),
+            "diagnostics": _baseline_status_map(diagnostics.get("checks", [])),
+        },
+        "read_only": True,
+        "notes": [
+            "Local baseline for comparing system configuration and check states.",
+            "No hostname, username, IP/MAC addresses, logs, credentials or personal files are collected.",
+            "This is a change-detection aid, not a complete security audit.",
+        ],
+    }
+
+
+def _validate_baseline(data: object) -> dict[str, object]:
+    if not isinstance(data, dict):
+        raise ValueError("Baseline must contain a JSON object.")
+    if data.get("application") != APP_NAME:
+        raise ValueError("This file is not a TermiCore baseline.")
+    if data.get("schema_version") != BASELINE_SCHEMA_VERSION:
+        raise ValueError("Unsupported baseline schema version.")
+    if not isinstance(data.get("system"), dict) or not isinstance(data.get("checks"), dict):
+        raise ValueError("Baseline is missing required system/check data.")
+    for group in ("health", "performance", "diagnostics"):
+        if not isinstance(data["checks"].get(group, {}), dict):
+            raise ValueError(f"Baseline check group '{group}' is invalid.")
+    return data
+
+
+def save_baseline(destination: Optional[Path] = None) -> Path:
+    """Write a private, atomic baseline JSON file (mode 0600 where supported)."""
+    if destination is None:
+        baseline_dir = Path.home() / ".local" / "share" / "termicore" / "baselines"
+        stamp = dt.datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
+        destination = baseline_dir / f"termicore-baseline-{stamp}.json"
+    destination = destination.expanduser()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(baseline_data(), indent=2, ensure_ascii=False) + "\n"
+    temporary_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=str(destination.parent),
+            prefix=f".{destination.name}.", suffix=".tmp", delete=False,
+        ) as handle:
+            temporary_path = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            temporary_path.chmod(0o600)
+        except OSError:
+            pass
+        os.replace(temporary_path, destination)
+        temporary_path = None
+        try:
+            destination.chmod(0o600)
+        except OSError:
+            pass
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink()
+            except OSError:
+                pass
+    return destination
+
+
+def load_baseline(path: Path) -> dict[str, object]:
+    try:
+        data = json.loads(path.expanduser().read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Baseline JSON is invalid: {exc.msg}.") from exc
+    return _validate_baseline(data)
+
+
+def compare_baseline_data(
+    baseline: dict[str, object], current: Optional[dict[str, object]] = None,
+) -> dict[str, object]:
+    """Compare stable system facts and health status labels, not noisy metrics."""
+    baseline = _validate_baseline(baseline)
+    current_data = _validate_baseline(current if current is not None else baseline_data())
+    old_system = baseline["system"]
+    new_system = current_data["system"]
+    system_changes: list[dict[str, str]] = []
+    for field in BASELINE_SYSTEM_FIELDS:
+        before = str(old_system.get(field, "Not recorded"))
+        after = str(new_system.get(field, "Not recorded"))
+        if before != after:
+            system_changes.append({"field": field, "before": before, "after": after})
+
+    check_changes: list[dict[str, str]] = []
+    old_checks = baseline["checks"]
+    new_checks = current_data["checks"]
+    for group in ("health", "performance", "diagnostics"):
+        before_map = old_checks.get(group, {})
+        after_map = new_checks.get(group, {})
+        for name in sorted(set(before_map) | set(after_map)):
+            before = before_map.get(name)
+            after = after_map.get(name)
+            if before != after:
+                check_changes.append({
+                    "group": group,
+                    "name": str(name),
+                    "before": str(before) if before is not None else "NEW",
+                    "after": str(after) if after is not None else "REMOVED",
+                })
+
+    return {
+        "baseline_generated_at": str(baseline.get("generated_at", "Unknown")),
+        "current_generated_at": str(current_data.get("generated_at", "Unknown")),
+        "system_changes": system_changes,
+        "check_changes": check_changes,
+        "system_change_count": len(system_changes),
+        "check_change_count": len(check_changes),
+        "changed": bool(system_changes or check_changes),
+        "read_only": True,
+    }
+
+
+def baseline_diff_lines(result: dict[str, object]) -> list[str]:
+    system_changes = result["system_changes"]
+    check_changes = result["check_changes"]
+    lines = [
+        "SYSTEM BASELINE COMPARISON",
+        "==========================",
+        f"Baseline: {result['baseline_generated_at']}",
+        f"Current:  {result['current_generated_at']}",
+        "",
+    ]
+    if not system_changes and not check_changes:
+        lines.append("No drift detected in recorded system facts or check statuses.")
+    else:
+        if system_changes:
+            lines.append("SYSTEM FACT CHANGES")
+            for item in system_changes:
+                lines.append(f"- {item['field']}: {item['before']} -> {item['after']}")
+        if check_changes:
+            lines += ["", "CHECK STATUS CHANGES"]
+            for item in check_changes:
+                lines.append(f"- [{item['group']}] {item['name']}: {item['before']} -> {item['after']}")
+    lines += [
+        "",
+        f"Summary: {result['system_change_count']} system fact change(s), "
+        f"{result['check_change_count']} check status change(s).",
+        "No system settings were changed.",
+        "This comparison is a change-detection aid, not a complete security audit.",
+    ]
+    return lines
+
+
+def latest_baseline_path() -> Optional[Path]:
+    directory = Path.home() / ".local" / "share" / "termicore" / "baselines"
+    try:
+        candidates = list(directory.glob("termicore-baseline-*.json"))
+    except OSError:
+        return None
+    return max(candidates, key=lambda item: item.stat().st_mtime) if candidates else None
+
+
+def do_compare_baseline(stdscr) -> None:
+    latest = latest_baseline_path()
+    default_hint = str(latest) if latest else "No saved baseline found"
+    entered = prompt(stdscr, f"Baseline JSON path (blank = latest; {default_hint}):")
+    path = Path(entered).expanduser() if entered else latest
+    if path is None:
+        show_text(stdscr, "Compare baseline", ["No saved baseline exists yet.", "Use Save system baseline first."])
+        return
+    try:
+        baseline = load_baseline(path)
+        result = compare_baseline_data(baseline)
+        show_text(stdscr, "System baseline comparison", baseline_diff_lines(result))
+    except (OSError, ValueError) as exc:
+        show_text(stdscr, "Cannot compare baseline", [str(exc)])
+
 def main_menu(stdscr) -> None:
     options = [
         "System health snapshot",
@@ -1967,6 +2192,8 @@ def main_menu(stdscr) -> None:
         "Export system report (HTML)",
         "Export privacy-redacted support bundle",
         "SSH server baseline",
+        "Save system baseline",
+        "Compare system baseline",
         "Diagnostics",
         "About / Help",
         "Exit",
@@ -1991,14 +2218,17 @@ def main_menu(stdscr) -> None:
         lambda: show_text(stdscr, "HTML report exported", [str(export_html_report()), "", "The self-contained HTML report is saved locally.", "No remote fonts, scripts or network requests are used."]),
         lambda: show_text(stdscr, "Support bundle exported", [str(export_support_bundle()), "", "Privacy-redacted local diagnostics ZIP created.", "No journal logs, credentials, shell history or personal files were collected.", "Review the ZIP manually before sharing; redaction cannot guarantee removal of every identifier."]),
         lambda: show_text(stdscr, "SSH server baseline", ssh_security_lines()),
+        lambda: show_text(stdscr, "System baseline saved", [str(save_baseline()), "", "Baseline saved locally with owner-only permissions where supported.", "It contains system facts and check statuses, not hostnames, IP addresses or logs."]),
+        lambda: do_compare_baseline(stdscr),
         lambda: show_text(stdscr, "Diagnostics", doctor_lines()),
         lambda: show_text(stdscr, "About / Help", [
             f"{APP_NAME} v{VERSION}",
             "A lightweight Linux terminal control center.",
             "",
-            "V6.3: final 6.x release; adds structured --doctor-json diagnostics and a safer atomic installer.",
-            "V6.2: adds verified TLS certificate and hostname checks for one chosen endpoint.",
-            "V6.1: adds a read-only local listening-port audit and includes it in support bundles.",
+            "V7.0: adds local system baselines and drift comparison for configuration and health status changes.",
+            "V6.3: added structured --doctor-json diagnostics and a safer atomic installer.",
+            "V6.2: added verified TLS certificate and hostname checks for one chosen endpoint.",
+            "V6.1: added a read-only local listening-port audit and support-bundle summary.",
             "",
             "Navigation: Arrow keys or J/K, Enter to select, Q to go back.",
             "Administrative actions require typing YES before running.",
@@ -2060,6 +2290,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--security", action="store_true", help="print read-only security overview including SSH baseline")
     parser.add_argument("--ssh-check", action="store_true", help="inspect effective OpenSSH server settings without changing them")
     parser.add_argument("--export-bundle", nargs="?", const="", metavar="PATH", help="export a privacy-redacted local support ZIP (optional output path)")
+    parser.add_argument("--save-baseline", nargs="?", const="", metavar="PATH", help="save a local, privacy-minimized system baseline (optional output path)")
+    parser.add_argument("--compare-baseline", metavar="PATH", help="compare current system facts and check states with a saved baseline")
     return parser.parse_args()
 
 
@@ -2125,6 +2357,25 @@ def cli() -> int:
         print("TermiCore — OpenSSH baseline\n============================")
         print("\n".join(ssh_security_lines()))
         return 0
+    if args.save_baseline is not None:
+        try:
+            destination = Path(args.save_baseline).expanduser() if args.save_baseline else None
+            saved = save_baseline(destination)
+            print(f"System baseline saved: {saved}")
+            print("Baseline contains minimized system facts and check statuses; no hostname, IP/MAC addresses or logs are collected.")
+            return 0
+        except OSError as exc:
+            print(f"Could not save system baseline: {exc}", file=sys.stderr)
+            return 1
+    if args.compare_baseline is not None:
+        try:
+            baseline = load_baseline(Path(args.compare_baseline).expanduser())
+            result = compare_baseline_data(baseline)
+            print("\n".join(baseline_diff_lines(result)))
+            return 1 if result["changed"] else 0
+        except (OSError, ValueError) as exc:
+            print(f"Could not compare system baseline: {exc}", file=sys.stderr)
+            return 2
     if args.export_bundle is not None:
         try:
             destination = Path(args.export_bundle).expanduser() if args.export_bundle else None
